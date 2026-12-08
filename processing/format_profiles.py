@@ -18,7 +18,8 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-CANONICAL = ("timestamp", "severity", "source", "message", "trace_id", "actor_id", "actor_type", "session_id")
+CANONICAL = ("timestamp", "severity", "source", "message", "trace_id", "actor_id", "actor_type", "session_id",
+             "action")
 # Who acted: a person, a service account / workload, or an AI agent. Any other value is dropped.
 ACTOR_TYPES = ("human", "service", "agent")
 DEFAULT_PROFILE = "generic"

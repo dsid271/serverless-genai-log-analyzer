@@ -58,6 +58,9 @@ class SpikeBaseline:
     def enabled(self) -> bool:
         return self.factor > 0
 
+    def forget(self, source: str) -> None:
+        self._sources.pop(source, None)
+
     def baseline(self, source: str) -> Optional[float]:
         s = self._sources.get(source)
         return s.mean if s and s.windows >= self.warmup else None

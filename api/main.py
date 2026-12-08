@@ -187,6 +187,18 @@ plugin_registry.register(
 
 plugin_registry.register(
     PluginSpec(
+        name="agent_behaviour",
+        kind="detector",
+        factory=lambda: __import__("core.detectors.agent_behaviour", fromlist=["AgentBehaviourDetector"]).AgentBehaviourDetector(
+            event_bus,
+            triage,
+            incident_bus,
+        ),
+    )
+)
+
+plugin_registry.register(
+    PluginSpec(
         name="simple_summary",
         kind="analyzer",
         factory=lambda: __import__("core.analyzers.simple_incident_summary", fromlist=["SimpleIncidentSummaryAnalyzer"]).SimpleIncidentSummaryAnalyzer(),

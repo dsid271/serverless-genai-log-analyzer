@@ -36,6 +36,7 @@ COLUMNS = {
     "actor_id": "string",
     "actor_type": "string",
     "session_id": "string",
+    "action": "string",
 }
 
 # First numeric field found is the request latency; OTLP attributes arrive with dots as underscores.
@@ -114,6 +115,7 @@ class RecordProcessor:
             "actor_id": str(clean["actor_id"]) if clean.get("actor_id") else None,
             "actor_type": str(clean["actor_type"]) if clean.get("actor_type") else None,
             "session_id": str(clean["session_id"]) if clean.get("session_id") else None,
+            "action": str(clean["action"]) if clean.get("action") else None,
         }
 
 

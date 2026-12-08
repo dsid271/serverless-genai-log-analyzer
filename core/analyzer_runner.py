@@ -22,11 +22,14 @@ class AnalyzerRunner:
         self._enabled = enabled_analyzers
         self._task: Optional[asyncio.Task] = None
         self._running = False
+        self._queue: Optional[asyncio.Queue] = None
 
     async def start(self) -> None:
         if self._running:
             return
         self._running = True
+        if self._queue is None:
+            self._queue = self._bus.subscribe()
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
@@ -35,7 +38,7 @@ class AnalyzerRunner:
             self._task.cancel()
 
     async def _run(self) -> None:
-        q = self._bus.queue()
+        q = self._queue
         print(f"RUNNER STARTED, enabled={self._enabled}", flush=True)
         while self._running:
             # Errors from q.get() itself (e.g. queue bound to another event loop)

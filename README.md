@@ -20,6 +20,7 @@ On-call engineers face thousands of near-identical log lines that often contain 
 - **Modular plugin system** via `ENABLED_CONNECTORS`, `ENABLED_DETECTORS`, `ENABLED_ANALYZERS`
 - **Plugin loading** via `PLUGIN_MODULES` (derived-image friendly)
 - **Error-spike detection** (`error_spike`) that raises incidents into a **SQLite incident store** (`INCIDENTS_DB`), with analyzer outputs attached
+- **Agent behaviour detection** (`agent_behaviour`, opt-in): rule-based checks per agent on every log, successful or not (see [Agent behaviour detector](#agent-behaviour-detector))
 - **Incident triage** (see [Incident triage](#incident-triage)): grouping, rule-based severity scoring, ownership routing, deployment correlation, operator feedback, and a runbook/postmortem knowledge base used by `gemini_triage`
 - **PII redaction** (rule-based, plus optional NER when the spaCy model is installed), **Delta Lake** storage, **Chroma** vector search
 - **Prometheus metrics** and a local Grafana dashboard
@@ -32,7 +33,7 @@ On-call engineers face thousands of near-identical log lines that often contain 
 
 ## Known Limitations
 
-- **Detection is a static threshold on the API path**: the API's detector counts `ERROR`/`CRITICAL` logs in a sliding window, with no learned baseline and no prediction. Only the opt-in Spark job uses per-source baselines, for error counts and for p95 latency (see below). Grouping joins hits that share a source, a `trace_id` or a `session_id` within `INCIDENT_GROUP_WINDOW_SECONDS`, and the incident lists the actors seen (`details.actors`: `actor_id`, `actor_type`, and a count on the API path). The same actor alone does not link incidents. Services whose errors carry no common trace or session id are not linked; there is no service dependency graph. Actors and sessions are only recorded and grouped on; nothing yet flags unusual actor behaviour, and the Gemini triage prompt does not receive them.
+- **Error detection is a static threshold on the API path**: the API's error detector counts `ERROR`/`CRITICAL` logs in a sliding window, with no learned baseline and no prediction. Only the opt-in Spark job uses per-source baselines, for error counts and for p95 latency (see below); the opt-in agent behaviour detector uses a per-agent rate baseline. Grouping joins hits that share a source, a `trace_id` or a `session_id` within `INCIDENT_GROUP_WINDOW_SECONDS`, and the incident lists the actors seen (`details.actors`: `actor_id`, `actor_type`, and a count on the API path). The same actor alone does not link incidents. Services whose errors carry no common trace or session id are not linked; there is no service dependency graph. The opt-in `agent_behaviour` detector flags unusual agent behaviour with fixed rules (see below); the Gemini triage prompt does not receive actors or sessions yet.
 - **Severity weights are hand-set**: the factors in `core/severity.py` are not fitted to historical data. Feedback is stored (`GET /feedback`) but nothing retrains on it yet; false positives only lower the score of later incidents on the same service.
 - **LLM triage eval is small**: `scripts/eval_triage.py` runs `gemini_triage` on the cases in `scripts/eval_triage_cases.yaml` and checks retrieval, that the answer cites the expected runbook and no other, severity and keywords. Five fictional cases, matched on titles and keywords; it is not a measure of accuracy on real incidents.
 - **Routing is a static file**: `config/ownership.yaml` is read at startup. There is no on-call schedule. PagerDuty and ServiceNow tickets are sent, but routing keys and assignment groups are mapped per team through env vars, not synced from those systems.
@@ -61,7 +62,7 @@ graph TB
 
     IpIntel["GeoLite2 / AbuseIPDB<br/>(optional)"]
     Tickets["PagerDuty / ServiceNow / webhook<br/>(optional)"]
-    Detector["error_spike detector<br/>(static threshold)"]
+    Detector["Detectors<br/>(error_spike: static threshold,<br/>agent_behaviour: per-agent rules)"]
     Triage["Triage<br/>(group, score, route)"]
     Incidents["Incident store<br/>(SQLite)"]
     Analyzers["Incident analyzers<br/>(simple_summary / gemini_triage)"]
@@ -195,7 +196,7 @@ docker build --target spark -t genai-log-analyzer-spark .   # Spark Structured S
 Modules are activated at runtime via env vars:
 
 - **`ENABLED_CONNECTORS`**: `kafka`, `spark_candidates`
-- **`ENABLED_DETECTORS`**: `error_spike`
+- **`ENABLED_DETECTORS`**: `error_spike`, `agent_behaviour`
 - **`ENABLED_ANALYZERS`**: `simple_summary`, `gemini_triage`
 
 Plugin loading:
@@ -225,6 +226,18 @@ Env vars:
 - **`ERROR_SPIKE_THRESHOLD`**: number of error events required to raise an incident
 - **`ERROR_SPIKE_WINDOW_SECONDS`**: sliding window for counting errors
 - **`ERROR_SPIKE_COOLDOWN_SECONDS`**: minimum seconds between incidents (dedup); set to `0` to disable cooldown (every error above the threshold then raises a new incident). The window is not cleared when an incident fires, so an incident's `count` is the real number of errors in the window.
+
+### Agent behaviour detector
+
+`agent_behaviour` (add it to `ENABLED_DETECTORS`) watches actors whose `actor_type` is in `AGENT_BEHAVIOUR_ACTOR_TYPES` (default `agent`) on every log, so an agent that misbehaves while every request succeeds is still seen. Each actor's first `AGENT_LEARN_EVENTS` (default 50) logs with an `action` are its learning period. After it:
+
+- **`agent_new_action`**: the actor performs an `action` it never performed before. Raised once per new action.
+- **`agent_no_session`**: the actor acts without a `session_id`, although every action it took while learning had one. At most once per `AGENT_NO_SESSION_COOLDOWN_SECONDS` (default 300) per actor.
+- **`agent_rate_spike`**: the actor's logs in a fixed `AGENT_RATE_WINDOW_SECONDS` window reach `AGENT_RATE_FACTOR` × its own average and at least `AGENT_RATE_MIN_COUNT`, once `AGENT_RATE_WARMUP` windows are learned (same EWMA baseline as the Spark job). This rule counts all of the actor's logs, with or without an `action`. `AGENT_RATE_FACTOR=0` turns it off.
+
+Incidents go through the normal triage, routing, analyzer and ticketing path, scored by an `agent_behaviour` factor instead of error volume. `details` has `behaviour_rule`, the actor, `actions`, sources, sessions and samples. Grouping is unchanged: two agents tripping the same rule on the same service within the group window become one incident listing both actors.
+
+Limits: state is in memory, so a restart starts every actor's learning period again, and only the API process sees it (the Spark job has no behaviour rules). The rules are fixed; nothing learns which new actions are expected. Tested with hand-built events, not with a real agent framework.
 
 ### Incident analyzers
 
@@ -393,7 +406,7 @@ Different platforms name their fields differently (`_time`, `log_level`, `severi
 - **Built-in profiles**: `generic` (default), `siem_hec`, `otlp` (used by `POST /v1/logs`), `acme_insight`, `acme_ai_platform`. The last two are fictional examples to copy from.
 - **Select one**: `LOG_FORMAT_PROFILE` (all channels), `KAFKA_FORMAT_PROFILE` (Kafka only), or `{"format": "acme_insight", "logs": [...]}` on `POST /ingest`. An unknown name returns 400 on the API and stops the Kafka connector from starting.
 - **Onboard a platform**: add a profile with candidate field paths (first non-empty wins), a `severity_map`, optional `timestamp_formats` and `defaults`. No code change. Use `FORMAT_PROFILES_PATH` to load a different file.
-- **Actor and session fields** (optional): `actor_id`, `actor_type` (`human`, `service` or `agent`) and `session_id` record who or what acted and in which session. The `otlp` profile reads `gen_ai.agent.id` (type `agent`), `user.id` or `enduser.id` (type `human`) and `session.id`. `generic` reads `actor_id`, `agent_id` (type `agent`), `principal_id`, `session_id`, `sessionId`, and an explicit `actor_type`. A profile's `actor_types` map says which type each source path implies; an unknown `actor_type` value is dropped. A person's `actor_id` (type `human` or unknown) is replaced with a stable `anon_<hash>` token at redaction, so activity can be grouped per person without storing the id. Agent and service ids are stored as sent. They are stored and queryable (`/query` filters and groups on them, and the Spark table has the columns). Incidents group on `session_id` and list the actors involved (see Incident triage). `gen_ai.conversation.id` is not mapped, because the OpenTelemetry GenAI conventions say it is not a session id. Tested with hand-built records, not with a real agent framework.
+- **Actor and session fields** (optional): `actor_id`, `actor_type` (`human`, `service` or `agent`) and `session_id` record who or what acted and in which session. The `otlp` profile reads `gen_ai.agent.id` (type `agent`), `user.id` or `enduser.id` (type `human`) and `session.id`. `generic` reads `actor_id`, `agent_id` (type `agent`), `principal_id`, `session_id`, `sessionId`, and an explicit `actor_type`. A profile's `actor_types` map says which type each source path implies; an unknown `actor_type` value is dropped. A person's `actor_id` (type `human` or unknown) is replaced with a stable `anon_<hash>` token at redaction, so activity can be grouped per person without storing the id. Agent and service ids are stored as sent. They are stored and queryable (`/query` filters and groups on them, and the Spark table has the columns). Incidents group on `session_id` and list the actors involved (see Incident triage). An optional `action` field says what the actor did: `otlp` reads `gen_ai.tool.name`, else `gen_ai.operation.name`; `generic` reads `action` or `tool_name`. The agent behaviour detector learns each agent's actions from it. `gen_ai.conversation.id` is not mapped, because the OpenTelemetry GenAI conventions say it is not a session id. Tested with hand-built records, not with a real agent framework.
 
 Local broker with Docker Compose (single-node KRaft, `profiles: ["kafka"]`). The api service reaches it at `kafka:29092`, and host tools use `localhost:9092`:
 ```powershell
@@ -485,7 +498,7 @@ uv run pytest test_api_endpoints.py test_audit.py test_redactor.py test_error_sp
 Notes:
 - CI runs this same command, then `uv run python scripts/eval_triage.py --retrieval-only --min-pass 1.0`: no LLM and no key, it checks that each case in `scripts/eval_triage_cases.yaml` retrieves its expected runbook. The full eval (answer grounding) needs `GEMINI_API_KEY` and is not run in CI.
 - `test_api_endpoints.py` also covers `gemini_triage` with a fake Gemini client (prompt contents, whitelisted incident fields, references, failure), the analyzer runner when a key is missing, `LogConsumer` and `KafkaConnector` with fake aiokafka objects (decoding, commit only after the batch is stored, rewind on failure, reconnect backoff), `/query` latency percentiles, and the backup script.
-- `test_error_spike.py` covers the detector (it used to stop after its first incident) and triage: grouping, routing, severity factors, late deployment correlation, and feedback.
+- `test_error_spike.py` covers the detector (it used to stop after its first incident), the agent behaviour rules, and triage: grouping, routing, severity factors, late deployment correlation, and feedback.
 - `test_api_endpoints.py` also covers the ticket dispatcher (threshold, retry after failure, update, resolve), webhook HMAC signing, and batched IP enrichment, all with fakes and no network calls.
 - Without the spaCy model, the redactor tests run in rules-only mode.
 
