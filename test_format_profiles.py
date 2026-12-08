@@ -194,3 +194,67 @@ def test_spark_record_processor_normalizes_redacts_and_patterns(monkeypatch, tmp
     assert proc.process(b"[1, 2]") is None
     with pytest.raises(ValueError):
         RecordProcessor(format_profile="does_not_exist")
+
+
+def test_actor_and_session_fields_map_from_generic_and_otlp(norm):
+    agent = one(norm, {"message": "m", "agent_id": "agent-7", "sessionId": "s-1"}, "generic")
+    assert (agent["actor_id"], agent["actor_type"], agent["session_id"]) == ("agent-7", "agent", "s-1")
+    assert not {"agent_id", "sessionId"} & agent.keys()
+
+    # An explicit actor_type wins over the type implied by the path; an unknown one is dropped.
+    explicit = one(norm, {"message": "m", "agent_id": "svc-acct", "actor_type": " Service "}, "generic")
+    assert explicit["actor_type"] == "service"
+    junk = one(norm, {"message": "m", "actor_id": "x", "actor_type": "robot"}, "generic")
+    assert junk["actor_id"] == "x" and "actor_type" not in junk
+
+    otlp = one(norm, {"body": "m", "gen_ai_agent_id": "arn:aws:bedrock:us-east-1:1:agent/42",
+                      "user_id": "u-9", "session_id": "sess-3", "gen_ai_conversation_id": "conv-1"}, "otlp")
+    assert (otlp["actor_id"], otlp["actor_type"], otlp["session_id"]) == (
+        "arn:aws:bedrock:us-east-1:1:agent/42", "agent", "sess-3")
+    assert otlp["user_id"] == "u-9" and otlp["gen_ai_conversation_id"] == "conv-1"
+
+    person = one(norm, {"body": "m", "enduser_id": "alice@example.com"}, "otlp")
+    assert (person["actor_id"], person["actor_type"]) == ("alice@example.com", "human")
+
+    assert not {"actor_id", "actor_type", "session_id"} & one(norm, {"message": "m"}, "generic").keys()
+
+
+def test_actor_types_must_be_known(tmp_path):
+    path = tmp_path / "p.yaml"
+    path.write_text("profiles:\n  generic:\n    actor_types: {agent_id: robot}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="actor_types"):
+        FormatNormalizer(str(path))
+
+
+def test_redaction_pseudonymizes_people_but_keeps_agent_and_service_ids(monkeypatch, tmp_path):
+    monkeypatch.setenv("PII_LEARNED_DB", str(tmp_path / "learned.sqlite3"))
+    from processing.redactor import LogRedactor
+
+    red = LogRedactor(use_ner=False)
+    human = red.redact_log({"message": "m", "actor_id": "alice@example.com", "actor_type": "human"})
+    unknown = red.redact_log({"message": "m", "actor_id": "alice@example.com"})
+    again = red.redact_log({"message": "m", "actor_id": "alice@example.com", "actor_type": "human"})
+    assert human["actor_id"].startswith("anon_") and "alice" not in human["actor_id"]
+    assert human["actor_id"] == unknown["actor_id"] == again["actor_id"]
+    assert "actor_id" in human["pii_fields"] and human["contains_pii"] is True
+
+    for kind in ("agent", "service"):
+        out = red.redact_log({"message": "m", "actor_id": "agent-7", "actor_type": kind, "session_id": "s-1"})
+        assert out["actor_id"] == "agent-7" and out["session_id"] == "s-1" and out["contains_pii"] is False
+
+    assert "actor_id" not in red.redact_log({"message": "m"})
+
+
+def test_spark_record_carries_actor_and_session(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("PII_LEARNED_DB", str(tmp_path / "learned.sqlite3"))
+    from spark.transform import COLUMNS, RecordProcessor
+
+    proc = RecordProcessor(format_profile="otlp")
+    row = proc.process(json.dumps({"body": "tool call failed", "gen_ai_agent_id": "agent-7",
+                                   "session_id": "sess-3", "severityText": "ERROR"}))
+    assert set(row) == set(COLUMNS)
+    assert (row["actor_id"], row["actor_type"], row["session_id"]) == ("agent-7", "agent", "sess-3")
+    plain = proc.process(json.dumps({"body": "hello"}))
+    assert plain["actor_id"] is None and plain["actor_type"] is None and plain["session_id"] is None
