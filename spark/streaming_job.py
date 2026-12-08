@@ -81,6 +81,23 @@ def normalized_logs(spark, bootstrap: str):
     )
 
 
+def _who_aggs():
+    """Sessions and actors seen in a window (same caps as core.triage). Spark has no per-actor
+    counts here, so actors carry no `count`."""
+    from pyspark.sql import functions as F
+
+    actor = F.when(F.col("actor_id").isNotNull(),
+                   F.struct(F.col("actor_id").alias("actor_id"), F.col("actor_type").alias("actor_type")))
+    return [
+        F.slice(F.collect_set("session_id"), 1, 50).alias("session_ids"),
+        F.slice(F.collect_set(actor), 1, 20).alias("actors"),
+    ]
+
+
+def _actor_dicts(actors) -> list:
+    return [{"actor_id": a["actor_id"], "actor_type": a["actor_type"]} for a in (actors or []) if a["actor_id"]]
+
+
 def window_counts(logs, window: str, watermark: str):
     """Per-source error counts per event-time window (all windows; the baseline filters)."""
     from pyspark.sql import functions as F
@@ -97,9 +114,10 @@ def window_counts(logs, window: str, watermark: str):
             F.first("message", ignorenulls=True).alias("sample"),
             # Same cap as core.triage.MAX_TRACE_IDS.
             F.slice(F.collect_set("trace_id"), 1, 50).alias("trace_ids"),
+            *_who_aggs(),
         )
         .select("source", F.unix_timestamp("w.start").alias("start"), F.unix_timestamp("w.end").alias("end"),
-                "count", "critical_count", "pii", "patterns", "sample", "trace_ids")
+                "count", "critical_count", "pii", "patterns", "sample", "trace_ids", "session_ids", "actors")
     )
 
 
@@ -118,10 +136,11 @@ def window_latency(logs, window: str, watermark: str):
             F.max("duration_ms").alias("max_ms"),
             F.max_by("message", "duration_ms").alias("sample"),
             F.slice(F.collect_set("trace_id"), 1, 50).alias("trace_ids"),
+            *_who_aggs(),
         )
         .select("source", F.unix_timestamp("w.start").alias("start"), F.unix_timestamp("w.end").alias("end"),
                 "n", F.col("q")[0].alias("p50_ms"), F.col("q")[1].alias("p95_ms"), F.col("q")[2].alias("p99_ms"),
-                "max_ms", "sample", "trace_ids")
+                "max_ms", "sample", "trace_ids", "session_ids", "actors")
     )
 
 
@@ -142,6 +161,8 @@ def candidate_payload(row: dict) -> dict:
         "patterns": row.get("patterns"),
         "sample": row.get("sample"),
         "trace_ids": list(row.get("trace_ids") or []),
+        "session_ids": list(row.get("session_ids") or []),
+        "actors": _actor_dicts(row.get("actors")),
         "threshold": row["threshold"],
         "baseline": row["baseline"],
         "reason": row["reason"],
@@ -165,6 +186,8 @@ def latency_payload(row: dict) -> dict:
         "max_ms": _ms(row.get("max_ms")),
         "sample": row.get("sample"),
         "trace_ids": list(row.get("trace_ids") or []),
+        "session_ids": list(row.get("session_ids") or []),
+        "actors": _actor_dicts(row.get("actors")),
         "threshold": row["threshold"],
         "baseline": row["baseline"],
         "reason": row["reason"],

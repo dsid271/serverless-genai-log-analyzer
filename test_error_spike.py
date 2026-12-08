@@ -323,3 +323,68 @@ def test_latency_candidate_raises_latency_incident_scored_on_p95(monkeypatch, tm
     assert "p95 2400.0 ms" in lat["message"] and lat["routing"]["team"] == "payments"
     factors = {f["factor"]: f for f in lat["severity"]["factors"]}
     assert "volume" not in factors and factors["latency"]["points"] == 30
+
+
+def test_shared_session_id_groups_incidents_across_services_and_merges_actors(monkeypatch, tmp_path):
+    t = _triage(tmp_path, group_window="900", monkeypatch=monkeypatch)
+    agent = {"actor_id": "agent-7", "actor_type": "agent", "count": 4}
+    first, _ = t.raise_incident("error_spike", "spike", {
+        **_details({"orders-db": 8}), "session_ids": ["s1", "s2"], "actors": [agent]})
+    second, is_new = t.raise_incident("error_spike", "spike", {
+        **_details({"payments-api": 9}), "session_ids": ["s2", "s3"],
+        "actors": [{**agent, "count": 6}, {"actor_id": "anon_ab12", "actor_type": "human", "count": 2}]})
+    other, other_new = t.raise_incident("error_spike", "spike", {
+        **_details({"notif-worker": 6}), "session_ids": ["s9"], "actors": [agent]})
+
+    assert not is_new and second.id == first.id
+    assert second.details["sources"] == ["orders-db", "payments-api"]
+    assert second.details["session_ids"] == ["s2", "s3", "s1"]
+    assert second.details["actors"] == [{"actor_id": "agent-7", "actor_type": "agent", "count": 6},
+                                        {"actor_id": "anon_ab12", "actor_type": "human", "count": 2}]
+    # The same actor in an unrelated session and service does not link incidents by itself.
+    assert other_new and other.id != first.id
+
+
+def test_detector_puts_sessions_and_actors_on_the_incident(monkeypatch, tmp_path):
+    async def scenario():
+        bus, store, det = _make(monkeypatch, tmp_path, cooldown="60", threshold="3")
+        await det.start()
+        for source, sid, actor in (("a", "s1", "agent-7"), ("b", "s1", "agent-7"), ("c", "s2", None)):
+            e = _event(source)
+            if sid:
+                e["session_id"] = sid
+            if actor:
+                e.update(actor_id=actor, actor_type="agent")
+            await bus.publish(e)
+        await asyncio.sleep(0.3)
+        items = store.list(limit=10)
+        await det.stop()
+        return items
+
+    (item,) = asyncio.run(scenario())
+    assert item["details"]["session_ids"] == ["s2", "s1"]
+    assert item["details"]["actors"] == [{"actor_id": "agent-7", "actor_type": "agent", "count": 2}]
+
+
+def test_spark_candidates_carry_sessions_and_actors_into_incidents(monkeypatch, tmp_path):
+    from core.connectors.candidates_connector import CandidateHandler
+    from spark.streaming_job import candidate_payload, latency_payload
+
+    class Row(dict):  # stands in for a pyspark Row: indexable by field name
+        pass
+
+    actors = [Row(actor_id="agent-7", actor_type="agent"), Row(actor_id=None, actor_type=None)]
+    err = candidate_payload({"source": "orders-db", "start": 1791712800, "end": 1791712860, "count": 9,
+                             "sample": "boom", "session_ids": ["s1"], "actors": actors,
+                             "threshold": 5, "baseline": 2.0, "reason": "baseline"})
+    assert err["actors"] == [{"actor_id": "agent-7", "actor_type": "agent"}] and err["session_ids"] == ["s1"]
+    lat = latency_payload({"source": "payments-api", "start": 1791712800, "end": 1791712860, "n": 50,
+                           "p95_ms": 2000.0, "session_ids": ["s1"], "actors": actors,
+                           "threshold": 800.0, "baseline": 400.0, "reason": "baseline"})
+
+    triage = _triage(tmp_path, "900", monkeypatch)
+    asyncio.run(CandidateHandler(triage)([err]))
+    asyncio.run(CandidateHandler(triage)([lat]))  # different kind: its own incident, same session ids kept
+    items = {i["kind"]: i for i in triage.store.list(limit=10)}
+    assert items["error_spike"]["details"]["session_ids"] == ["s1"]
+    assert items["latency_spike"]["details"]["actors"] == [{"actor_id": "agent-7", "actor_type": "agent"}]

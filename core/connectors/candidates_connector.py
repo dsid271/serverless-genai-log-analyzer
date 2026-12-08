@@ -16,6 +16,14 @@ from core.triage import TriageService
 logger = logging.getLogger(__name__)
 
 
+def _who(c: Dict[str, Any]) -> Dict[str, Any]:
+    """Session ids and actors of a candidate, in the shape core.triage groups and merges on."""
+    actors = [{"actor_id": str(a["actor_id"]), "actor_type": a.get("actor_type"),
+               **({"count": int(a["count"])} if a.get("count") else {})}
+              for a in (c.get("actors") or []) if isinstance(a, dict) and a.get("actor_id")]
+    return {"session_ids": [str(s) for s in (c.get("session_ids") or []) if s], "actors": actors}
+
+
 class CandidateHandler:
     """Turns candidate records into incidents, once per (source, window_start).
 
@@ -47,6 +55,7 @@ class CandidateHandler:
             "sources": [source],
             "source_counts": {source: count},
             "trace_ids": [str(t) for t in (c.get("trace_ids") or []) if t],
+            **_who(c),
         }
 
     def _latency_details(self, c: Dict[str, Any]) -> Dict[str, Any]:
@@ -65,6 +74,7 @@ class CandidateHandler:
             "sources": [source],
             "source_counts": {source: count},
             "trace_ids": [str(t) for t in (c.get("trace_ids") or []) if t],
+            **_who(c),
         }
 
     async def __call__(self, candidates: List[Dict[str, Any]]) -> None:
