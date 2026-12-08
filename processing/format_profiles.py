@@ -18,7 +18,9 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-CANONICAL = ("timestamp", "severity", "source", "message", "trace_id")
+CANONICAL = ("timestamp", "severity", "source", "message", "trace_id", "actor_id", "actor_type", "session_id")
+# Who acted: a person, a service account / workload, or an AI agent. Any other value is dropped.
+ACTOR_TYPES = ("human", "service", "agent")
 DEFAULT_PROFILE = "generic"
 _DEFAULT_PATH = os.path.join(os.path.dirname(__file__), "format_profiles.yaml")
 
@@ -109,6 +111,11 @@ class FormatProfile:
         self.severity_map = {str(k).upper(): str(v).upper() for k, v in (spec.get("severity_map") or {}).items()}
         self.timestamp_formats = list(spec.get("timestamp_formats") or [])
         self.defaults = {k: v for k, v in (spec.get("defaults") or {}).items() if k in CANONICAL}
+        # actor_id source path -> actor type, used when the record has no explicit actor_type.
+        self.actor_types = {str(p): str(t).lower() for p, t in (spec.get("actor_types") or {}).items()}
+        bad = sorted(set(self.actor_types.values()) - set(ACTOR_TYPES))
+        if bad:
+            raise ValueError(f"profile {name!r}: actor_types values must be in {list(ACTOR_TYPES)}, got {bad}")
 
     def _severity(self, value: Any) -> str:
         if not isinstance(value, bool) and (isinstance(value, (int, float)) or str(value).strip().isdigit()):
@@ -119,6 +126,7 @@ class FormatProfile:
 
     def normalize(self, log: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(log)
+        actor_path = None
         for canon in CANONICAL:
             value, used = None, None
             for path in self.fields.get(canon, ()):
@@ -141,9 +149,19 @@ class FormatProfile:
                 value = value if isinstance(value, str) else json.dumps(value, default=str)
             else:
                 value = str(value)
+            if canon == "actor_id":
+                actor_path = used
+            if canon == "actor_type":
+                value = value.strip().lower()
+                if value not in ACTOR_TYPES:
+                    logger.debug("profile %s: unknown actor_type %r dropped", self.name, value)
+                    _pop(out, used)
+                    continue
             if used != canon:
                 _pop(out, used)
             out[canon] = value
+        if actor_path in self.actor_types and _empty(out.get("actor_type")):
+            out["actor_type"] = self.actor_types[actor_path]
         return out
 
 

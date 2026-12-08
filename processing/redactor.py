@@ -23,6 +23,9 @@ SENSITIVE_KEYS = {
     "authorization", "ssn", "account_number", "card_number", "cvv",
 }
 
+# actor_type values whose actor_id is not personal data (see processing/format_profiles.py).
+NON_HUMAN_ACTORS = {"agent", "service"}
+
 CARD_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
 SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -305,7 +308,15 @@ class LogRedactor:
 
     def redact_log(self, log_entry: Dict[str, Any]) -> Dict[str, Any]:
         hits: List[str] = []
-        clean = self._walk(deepcopy(log_entry), "", hits)
+        entry = deepcopy(log_entry)
+        # An actor id is readable for agents and services, but a person's id is pseudonymized
+        # (stable token, so activity can still be grouped per actor). Unknown type counts as a person.
+        actor = entry.get("actor_id")
+        pseudonymize_actor = actor is not None and entry.get("actor_type") not in NON_HUMAN_ACTORS
+        if pseudonymize_actor:
+            entry["actor_id"] = self._pseudonymize(actor)
+            hits.append("actor_id")
+        clean = self._walk(entry, "", hits)
         clean["pii_fields"] = sorted(set(hits))
         clean["contains_pii"] = bool(hits)
         clean["redaction_mode"] = "rules+ner" if self.ner_available else "rules-only"

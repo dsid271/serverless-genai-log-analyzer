@@ -1,13 +1,20 @@
 # processing/format_profiles.yaml
 #
 # Log-format profiles: map a platform's own field names onto the internal
-# schema (timestamp, severity, source, message, trace_id) BEFORE redaction, storage
-# and detection. PII redaction rules live separately in pii_profiles.yaml.
+# schema (timestamp, severity, source, message, trace_id, actor_id, actor_type,
+# session_id) BEFORE redaction, storage and detection. PII redaction rules live
+# separately in pii_profiles.yaml.
 # trace_id is optional; incidents whose errors share a trace id are grouped across services.
+# actor_id / actor_type / session_id are optional too: who or what acted (a person, a
+# service account or an AI agent) and in which session. A person's actor_id is
+# pseudonymized at redaction; agent and service ids are stored as they are.
 #
 # Per profile:
 #   fields:           canonical field -> candidate paths, first non-empty wins.
 #                     Paths use dots for nesting ("resource.service.name").
+#   actor_types:      actor_id source path -> human / service / agent. Used when the
+#                     record has no actor_type of its own. No entry = type unknown,
+#                     which is treated like a person for redaction.
 #   severity_map:     source level (case-insensitive string or number) -> one of
 #                     DEBUG / INFO / WARNING / ERROR / CRITICAL.
 #   timestamp_formats: extra strptime formats tried after the built-ins
@@ -44,6 +51,11 @@ profiles:
       source: [source, service, service_name, app, application]
       message: [message, msg, log, body]
       trace_id: [trace_id, traceId, trace.id, traceid, dd.trace_id]
+      actor_id: [actor_id, agent_id, principal_id]
+      actor_type: [actor_type]
+      session_id: [session_id, sessionId, session.id]
+    actor_types:
+      agent_id: agent
     severity_map: *levels
 
   # SIEM HTTP-collector style envelope: epoch `time`, payload under `event`.
@@ -76,6 +88,14 @@ profiles:
       source: [resource_service_name]
       message: [body]
       trace_id: [traceId]
+      # OTel: gen_ai.agent.id (hosted agent), user.id (enduser.id is its older name), session.id.
+      # gen_ai.conversation.id is not a session id (the spec forbids it) and is not mapped.
+      actor_id: [gen_ai_agent_id, user_id, enduser_id]
+      session_id: [session_id]
+    actor_types:
+      gen_ai_agent_id: agent
+      user_id: human
+      enduser_id: human
     severity_map: *levels
     defaults:
       severity: INFO

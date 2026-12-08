@@ -33,6 +33,9 @@ COLUMNS = {
     "record": "string",
     "trace_id": "string",
     "duration_ms": "double",
+    "actor_id": "string",
+    "actor_type": "string",
+    "session_id": "string",
 }
 
 # First numeric field found is the request latency; OTLP attributes arrive with dots as underscores.
@@ -108,6 +111,9 @@ class RecordProcessor:
             "record": json.dumps(clean, default=str),
             "trace_id": str(clean["trace_id"]) if clean.get("trace_id") else None,
             "duration_ms": latency_ms(clean, self.latency_fields),
+            "actor_id": str(clean["actor_id"]) if clean.get("actor_id") else None,
+            "actor_type": str(clean["actor_type"]) if clean.get("actor_type") else None,
+            "session_id": str(clean["session_id"]) if clean.get("session_id") else None,
         }
 
 
