@@ -8,7 +8,7 @@ from collections import Counter, deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from core.event_bus import EventBus
-from core.triage import MAX_TRACE_IDS, TriageService
+from core.triage import MAX_ACTORS, MAX_SESSION_IDS, MAX_TRACE_IDS, TriageService
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +27,10 @@ class ErrorSpikeDetector:
         self._cooldown_seconds = int(os.getenv("ERROR_SPIKE_COOLDOWN_SECONDS", "60"))
         self._last_incident_at: float = 0.0
 
-        # (timestamp, contains_pii, source, severity, malicious_ip, country, trace_id) per error in the sliding window.
-        self._events: Deque[Tuple[float, bool, str, str, bool, Optional[str], Optional[str]]] = deque()
+        # (timestamp, contains_pii, source, severity, malicious_ip, country, trace_id, session_id,
+        # actor_id, actor_type) per error in the sliding window.
+        self._events: Deque[Tuple[float, bool, str, str, bool, Optional[str], Optional[str],
+                                  Optional[str], Optional[str], Optional[str]]] = deque()
 
     async def start(self) -> None:
         if self._running:
@@ -70,6 +72,9 @@ class ErrorSpikeDetector:
                 any(v is True for k, v in event.items() if k.endswith("_malicious")),
                 event.get("source_ip_country"),
                 str(event["trace_id"]) if event.get("trace_id") else None,
+                str(event["session_id"]) if event.get("session_id") else None,
+                str(event["actor_id"]) if event.get("actor_id") else None,
+                str(event["actor_type"]) if event.get("actor_type") else None,
             ))
             self._samples.append(str(event.get("message", ""))[:200])
 
@@ -87,6 +92,7 @@ class ErrorSpikeDetector:
         count = len(self._events)
         source_counts = Counter(e[2] for e in self._events)
         countries = Counter(e[5] for e in self._events if e[5])
+        actor_counts = Counter((e[8], e[9]) for e in self._events if e[8])
         details = {
             "window_seconds": self._window_seconds,
             "threshold": self._threshold,
@@ -102,6 +108,10 @@ class ErrorSpikeDetector:
             "top_countries": dict(countries.most_common(5)),
             # Most recent first; triage groups incidents across services on a shared trace id.
             "trace_ids": list(dict.fromkeys(e[6] for e in reversed(self._events) if e[6]))[:MAX_TRACE_IDS],
+            # Same for sessions: one agent session failing in several services is one incident.
+            "session_ids": list(dict.fromkeys(e[7] for e in reversed(self._events) if e[7]))[:MAX_SESSION_IDS],
+            "actors": [{"actor_id": i, "actor_type": t, "count": n}
+                       for (i, t), n in actor_counts.most_common(MAX_ACTORS)],
         }
 
         # SQLite work runs in a thread so it never stalls the API's event loop.
