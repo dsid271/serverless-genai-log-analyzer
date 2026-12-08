@@ -216,7 +216,14 @@ def test_actor_and_session_fields_map_from_generic_and_otlp(norm):
     person = one(norm, {"body": "m", "enduser_id": "alice@example.com"}, "otlp")
     assert (person["actor_id"], person["actor_type"]) == ("alice@example.com", "human")
 
-    assert not {"actor_id", "actor_type", "session_id"} & one(norm, {"message": "m"}, "generic").keys()
+    assert not {"actor_id", "actor_type", "session_id", "action"} & one(norm, {"message": "m"}, "generic").keys()
+
+
+def test_action_maps_tool_name_before_operation_name(norm):
+    tool = one(norm, {"body": "m", "gen_ai_operation_name": "execute_tool", "gen_ai_tool_name": "send_email"}, "otlp")
+    assert tool["action"] == "send_email" and tool["gen_ai_operation_name"] == "execute_tool"
+    assert one(norm, {"body": "m", "gen_ai_operation_name": "chat"}, "otlp")["action"] == "chat"
+    assert one(norm, {"message": "m", "tool_name": "search"}, "generic")["action"] == "search"
 
 
 def test_actor_types_must_be_known(tmp_path):
@@ -253,8 +260,11 @@ def test_spark_record_carries_actor_and_session(monkeypatch, tmp_path):
 
     proc = RecordProcessor(format_profile="otlp")
     row = proc.process(json.dumps({"body": "tool call failed", "gen_ai_agent_id": "agent-7",
-                                   "session_id": "sess-3", "severityText": "ERROR"}))
+                                   "session_id": "sess-3", "severityText": "ERROR",
+                                   "gen_ai_tool_name": "send_email"}))
     assert set(row) == set(COLUMNS)
-    assert (row["actor_id"], row["actor_type"], row["session_id"]) == ("agent-7", "agent", "sess-3")
+    assert (row["actor_id"], row["actor_type"], row["session_id"], row["action"]) == (
+        "agent-7", "agent", "sess-3", "send_email")
     plain = proc.process(json.dumps({"body": "hello"}))
     assert plain["actor_id"] is None and plain["actor_type"] is None and plain["session_id"] is None
+    assert plain["action"] is None

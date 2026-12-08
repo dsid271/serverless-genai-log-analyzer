@@ -17,6 +17,8 @@ _LEVEL_FLOORS = (("critical", 75), ("high", 50), ("medium", 25), ("low", 0))
 
 _TIER_POINTS = {1: 20, 2: 10}
 _LLM_POINTS = {"low": 0, "medium": 10, "high": 20}
+# core/detectors/agent_behaviour.py rules; rate_spike is scaled on count vs threshold instead.
+_BEHAVIOUR_POINTS = {"new_action": 25, "no_session": 20}
 
 
 def level_for(score: int) -> str:
@@ -42,7 +44,18 @@ def score_incident(
         if points:
             factors.append({"factor": name, "points": points, "detail": detail})
 
-    if details.get("p95_ms") is not None:
+    rule = details.get("behaviour_rule")
+    if rule == "rate_spike":
+        count = int(details.get("count") or 0)
+        limit = max(float(details.get("threshold") or 1), 1.0)
+        add("agent_behaviour", min(30, int(10 * count / limit)),
+            f"{count} events from one actor vs its threshold {limit:g}")
+    elif rule:
+        actions = ", ".join(details.get("actions") or [])
+        text = {"new_action": f"actor performed action(s) it never used before: {actions}",
+                "no_session": f"actor acted outside a session: {actions}"}.get(rule, rule)
+        add("agent_behaviour", _BEHAVIOUR_POINTS.get(rule, 10), text)
+    elif details.get("p95_ms") is not None:
         p95 = float(details["p95_ms"])
         limit = max(float(details.get("latency_threshold_ms") or 1), 1.0)
         add("latency", min(30, int(10 * p95 / limit)), f"p95 {p95:g} ms vs threshold {limit:g} ms")

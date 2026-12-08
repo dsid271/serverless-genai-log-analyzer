@@ -2,12 +2,14 @@
 #
 # Log-format profiles: map a platform's own field names onto the internal
 # schema (timestamp, severity, source, message, trace_id, actor_id, actor_type,
-# session_id) BEFORE redaction, storage and detection. PII redaction rules live
-# separately in pii_profiles.yaml.
+# session_id, action) BEFORE redaction, storage and detection. PII redaction rules
+# live separately in pii_profiles.yaml.
 # trace_id is optional; incidents whose errors share a trace id are grouped across services.
 # actor_id / actor_type / session_id are optional too: who or what acted (a person, a
 # service account or an AI agent) and in which session. A person's actor_id is
 # pseudonymized at redaction; agent and service ids are stored as they are.
+# action is optional: what the actor did (a tool or operation name). The
+# agent_behaviour detector learns each agent's actions from it.
 #
 # Per profile:
 #   fields:           canonical field -> candidate paths, first non-empty wins.
@@ -54,6 +56,7 @@ profiles:
       actor_id: [actor_id, agent_id, principal_id]
       actor_type: [actor_type]
       session_id: [session_id, sessionId, session.id]
+      action: [action, tool_name]
     actor_types:
       agent_id: agent
     severity_map: *levels
@@ -92,6 +95,8 @@ profiles:
       # gen_ai.conversation.id is not a session id (the spec forbids it) and is not mapped.
       actor_id: [gen_ai_agent_id, user_id, enduser_id]
       session_id: [session_id]
+      # gen_ai.tool.name (the tool an agent called), else gen_ai.operation.name (chat, execute_tool, ...).
+      action: [gen_ai_tool_name, gen_ai_operation_name]
     actor_types:
       gen_ai_agent_id: agent
       user_id: human

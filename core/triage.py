@@ -135,6 +135,9 @@ class TriageService:
         actors = merge_actors(new.get("actors"), old.get("actors"))
         if actors:
             merged["actors"] = actors
+        actions = sorted(set(old.get("actions") or []) | set(new.get("actions") or []))
+        if actions:
+            merged["actions"] = actions
         return merged
 
     # --- scoring / routing / correlation --------------------------------

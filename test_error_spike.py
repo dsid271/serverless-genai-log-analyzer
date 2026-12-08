@@ -215,7 +215,7 @@ def test_spark_candidates_raise_one_incident_per_window(monkeypatch, tmp_path):
     asyncio.run(scenario())
     items = triage.store.list(limit=10)
     assert len(items) == 2
-    assert incident_bus.queue().qsize() == 2
+    assert incident_bus.subscribe().qsize() == 2
     first = next(i for i in items if i["details"]["sources"] == ["payments-api"])
     assert first["kind"] == "error_spike" and first["details"]["origin"] == "spark"
     assert first["details"]["count"] == 25 and first["details"]["contains_pii"] is True
@@ -388,3 +388,92 @@ def test_spark_candidates_carry_sessions_and_actors_into_incidents(monkeypatch, 
     items = {i["kind"]: i for i in triage.store.list(limit=10)}
     assert items["error_spike"]["details"]["session_ids"] == ["s1"]
     assert items["latency_spike"]["details"]["actors"] == [{"actor_id": "agent-7", "actor_type": "agent"}]
+
+
+def test_event_bus_gives_every_subscriber_each_event():
+    async def scenario():
+        bus = EventBus()
+        await bus.publish({"n": 0})                      # before anyone subscribed: kept for the first
+        first, second = bus.subscribe(), bus.subscribe()
+        await bus.publish({"n": 1})
+        return [first.get_nowait()["n"] for _ in range(first.qsize())], [second.get_nowait()["n"]]
+
+    assert asyncio.run(scenario()) == ([0, 1], [1])
+
+
+def _agent(action=None, session="s1", actor="agent-7", actor_type="agent", source="tools-api"):
+    e = {"severity": "INFO", "message": f"{action} ok", "source": source, "actor_id": actor, "actor_type": actor_type}
+    if action:
+        e["action"] = action
+    if session:
+        e["session_id"] = session
+    return e
+
+
+def _behaviour(monkeypatch, tmp_path, **env):
+    from core.detectors.agent_behaviour import AgentBehaviourDetector
+
+    for k, v in {"AGENT_LEARN_EVENTS": "3", "AGENT_RATE_WARMUP": "2", "AGENT_RATE_MIN_COUNT": "5",
+                 "AGENT_RATE_FACTOR": "3", "AGENT_RATE_WINDOW_SECONDS": "60", **env}.items():
+        monkeypatch.setenv(k, v)
+    return AgentBehaviourDetector(EventBus(), _triage(tmp_path, monkeypatch=monkeypatch))
+
+
+def test_agent_new_action_and_no_session_after_learning(monkeypatch, tmp_path):
+    det = _behaviour(monkeypatch, tmp_path, AGENT_RATE_FACTOR="0")
+    learning = [_agent("search"), _agent("search"), _agent("read_file")]
+    assert det.check(learning + [_agent("search", actor="alice", actor_type="human")], 0) == []
+
+    (kind, message, details), = det.check([_agent("delete_records"), _agent("search")], 1)
+    assert kind == "agent_new_action" and "delete_records" in message
+    assert details["actions"] == ["delete_records"] and details["known_actions"] == 2
+    assert details["actors"] == [{"actor_id": "agent-7", "actor_type": "agent", "count": 1}]
+    assert det.check([_agent("delete_records")], 2) == []           # reported once, now known
+
+    # A second agent's new action on the same service groups into the open incident; actions are kept.
+    t = _triage(tmp_path, group_window="900", monkeypatch=monkeypatch)
+    t.raise_incident(kind, message, details)
+    other = {**details, "actions": ["export_all"], "actors": [{"actor_id": "agent-8", "actor_type": "agent"}]}
+    inc, is_new = t.raise_incident("agent_new_action", "agent agent-8 performed new action(s): export_all", other)
+    assert not is_new and inc.details["actions"] == ["delete_records", "export_all"]
+    assert [a["actor_id"] for a in inc.details["actors"]] == ["agent-7", "agent-8"]
+
+    (kind, _, details), = det.check([_agent("search", session=None)], 3)
+    assert kind == "agent_no_session" and details["session_ids"] == [] and details["actions"] == ["search"]
+    assert det.check([_agent("search", session=None)], 4) == []     # cooldown
+
+    # An agent that already acted outside sessions while learning is never flagged for it.
+    loose = [_agent("search", actor="agent-9", session=None)] + [_agent("search", actor="agent-9")] * 2
+    assert det.check(loose + [_agent("search", actor="agent-9", session=None)], 5) == []
+
+
+def test_agent_rate_spike_against_its_own_baseline(monkeypatch, tmp_path):
+    det = _behaviour(monkeypatch, tmp_path)
+    for w in range(3):                                   # 2 logs per window: baseline 2 after warmup
+        assert det.check([_agent(), _agent()], w * 60 + 1) == []
+    (kind, _, details), = det.check([_agent()] * 10, 3 * 60 + 1)
+    assert kind == "agent_rate_spike"
+    assert (details["count"], details["threshold"], details["baseline"]) == (10, 6.0, 2.0)
+    assert det.check([_agent()], 3 * 60 + 2) == []      # one incident per actor and window
+
+
+def test_agent_behaviour_and_error_spike_both_see_each_log(monkeypatch, tmp_path):
+    from core.detectors.agent_behaviour import AgentBehaviourDetector
+
+    monkeypatch.setenv("AGENT_LEARN_EVENTS", "0")
+    bus, store, err = _make(monkeypatch, tmp_path, cooldown="60", threshold="1")
+    agent = AgentBehaviourDetector(bus, err._triage, EventBus())
+
+    async def scenario():
+        await err.start()
+        await agent.start()
+        await bus.publish({**_agent("drop_table"), "severity": "ERROR"})
+        await asyncio.sleep(0.3)
+        await err.stop()
+        await agent.stop()
+        return {i["kind"]: i for i in store.list(limit=10)}
+
+    items = asyncio.run(scenario())
+    assert set(items) == {"error_spike", "agent_new_action"}
+    factors = {f["factor"] for f in items["agent_new_action"]["severity"]["factors"]}
+    assert "agent_behaviour" in factors and "volume" not in factors
