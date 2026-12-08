@@ -613,6 +613,36 @@ def test_gemini_triage_builds_prompt_from_whitelisted_fields_and_references(monk
                                   "url": None, "distance": 0.4}]
 
 
+def test_gemini_triage_prompt_carries_actors_actions_and_session_count_only(monkeypatch):
+    import asyncio
+    import json
+    from core.analyzers.gemini_incident_triage import GeminiIncidentTriageAnalyzer
+
+    calls = _fake_gemini(monkeypatch)
+    incident = {
+        "kind": "agent_new_action", "message": "agent agent-7 performed new action(s): delete_records",
+        "details": {
+            "count": 1, "sources": ["tools-api"], "behaviour_rule": "new_action", "internal_note": "SECRET-NOTE",
+            "actions": [f"action-{i}" for i in range(15)],
+            "actors": [{"actor_id": f"agent-{i}", "actor_type": "agent", "count": 2} for i in range(8)],
+            "session_ids": ["sess-secret-1", "sess-secret-2", "sess-secret-3"],
+        },
+    }
+    asyncio.run(GeminiIncidentTriageAnalyzer().analyze({"incident": incident}))
+
+    human = calls[0][1][1]
+    sent = json.loads(human.split("<incident>\n", 1)[1].split("\n</incident>", 1)[0])["details"]
+    assert sent["behaviour_rule"] == "new_action" and sent["session_count"] == 3
+    assert [a["actor_id"] for a in sent["actors"]] == [f"agent-{i}" for i in range(5)]   # capped at 5
+    assert sent["actors"][0] == {"actor_id": "agent-0", "actor_type": "agent", "count": 2}
+    assert sent["actions"] == [f"action-{i}" for i in range(10)]                        # capped at 10
+    assert "sess-secret" not in human and "SECRET-NOTE" not in human
+
+    longer = {**incident, "details": {**incident["details"], "actors": [{"actor_id": "y" * 500, "actor_type": "agent"}]}}
+    asyncio.run(GeminiIncidentTriageAnalyzer().analyze({"incident": longer}))
+    assert "y" * 100 in calls[1][1][1] and "y" * 101 not in calls[1][1][1]              # names are truncated
+
+
 def test_gemini_triage_reports_llm_failure_and_works_without_knowledge(monkeypatch):
     import asyncio
     from core.analyzers.gemini_incident_triage import GeminiIncidentTriageAnalyzer
