@@ -13,6 +13,10 @@ _ALLOWED = ("kind", "message")
 _ALLOWED_DETAILS = ("window_seconds", "threshold", "baseline", "count", "critical_count", "samples", "sources", "source_counts")
 _ALLOWED_DEPLOYMENT = ("service", "version", "environment", "deployed_at", "commit_sha")
 _MAX_DOC_CHARS = 1500
+# Who acted. Ids and action names are copied from ingested logs, so they are capped like any other untrusted text.
+_MAX_ACTORS = 5
+_MAX_ACTIONS = 10
+_MAX_NAME_CHARS = 100
 
 SYSTEM = (
     "You are an on-call SRE triage assistant. "
@@ -21,6 +25,10 @@ SYSTEM = (
     "<reference> holds runbooks, past postmortems and OWASP/CWE security references that may or may not apply; "
     "use them only when they match the incident, and name the ones you used in next_steps. "
     "A deployment listed on the incident shortly before it started is a likely cause. "
+    "details.actors lists who or what acted (actor_type human, service or agent; a human's id is an anonymised token) "
+    "and details.session_count the sessions involved. For an agent_* incident, details.behaviour_rule and "
+    "details.actions say what the agent did that was unusual for it. Weigh a compromised or manipulated agent, a "
+    "misconfiguration and a legitimate change against each other, and do not assume malice without evidence. "
     "Return only the requested structured fields. Be terse."
 )
 
@@ -33,11 +41,30 @@ class Triage(BaseModel):
     impact: str = Field(max_length=200)
 
 
+def _actor_context(details: Dict[str, Any]) -> Dict[str, Any]:
+    """Actors, actions and session count of an incident, capped. Session ids themselves are not sent."""
+    out: Dict[str, Any] = {}
+    actors = [{"actor_id": str(a["actor_id"])[:_MAX_NAME_CHARS], "actor_type": a.get("actor_type"),
+               **({"count": a["count"]} if a.get("count") else {})}
+              for a in (details.get("actors") or []) if isinstance(a, dict) and a.get("actor_id")]
+    if actors:
+        out["actors"] = actors[:_MAX_ACTORS]
+    actions = [str(a)[:_MAX_NAME_CHARS] for a in (details.get("actions") or [])]
+    if actions:
+        out["actions"] = actions[:_MAX_ACTIONS]
+    if details.get("behaviour_rule"):
+        out["behaviour_rule"] = str(details["behaviour_rule"])[:_MAX_NAME_CHARS]
+    if details.get("session_ids"):
+        out["session_count"] = len(details["session_ids"])
+    return out
+
+
 def project_incident(incident: Dict[str, Any]) -> Dict[str, Any]:
     """Whitelist what leaves the trust boundary. Additive by explicit choice only."""
     out = {k: incident.get(k) for k in _ALLOWED if incident.get(k) is not None}
     details = incident.get("details") or {}
     out["details"] = {k: details[k] for k in _ALLOWED_DETAILS if k in details}
+    out["details"].update(_actor_context(details))
     deployments = incident.get("deployments") or []
     if deployments:
         out["deployments"] = [{k: d.get(k) for k in _ALLOWED_DEPLOYMENT} for d in deployments[:5]]
