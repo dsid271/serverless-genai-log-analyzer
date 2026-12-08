@@ -49,6 +49,18 @@ def _source(e: Dict[str, Any]) -> str:
     return str(e.get("source") or "unknown")
 
 
+def _clip(name: Any, limit: int = 60) -> str:
+    """Actor ids and action names come from logs; keep them short in incident messages."""
+    text = str(name)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _names(names: List[str], shown: int = 3) -> str:
+    names = sorted(names)
+    extra = f" (+{len(names) - shown} more)" if len(names) > shown else ""
+    return ", ".join(_clip(n) for n in names[:shown]) + extra
+
+
 class AgentBehaviourDetector:
     def __init__(self, bus: EventBus, triage: TriageService, incident_bus: Optional[EventBus] = None):
         self._bus = bus
@@ -130,7 +142,7 @@ class AgentBehaviourDetector:
     def _check_actor(self, key: Tuple[str, str], st: _ActorState, events: List[Dict[str, Any]],
                      now: float) -> List[Hit]:
         actor_id, actor_type = key
-        who = f"{actor_type} {actor_id}"
+        who = f"{actor_type} {_clip(actor_id)}"
         new: Dict[str, List[Dict[str, Any]]] = {}
         no_session: List[Dict[str, Any]] = []
         for e in events:
@@ -151,12 +163,12 @@ class AgentBehaviourDetector:
         hits: List[Hit] = []
         if new:
             evs = [e for group in new.values() for e in group]
-            hits.append(("agent_new_action", f"{who} performed new action(s): {', '.join(sorted(new))}",
+            hits.append(("agent_new_action", f"{who} performed new action(s): {_names(list(new))}",
                          self._details("new_action", key, evs, actions=sorted(new),
                                        known_actions=len(st.actions) - len(new))))
         if no_session and now - st.last_no_session_at >= self._cooldown:
             st.last_no_session_at = now
-            hits.append(("agent_no_session", f"{who} acted outside a session on {_source(no_session[0])}",
+            hits.append(("agent_no_session", f"{who} acted outside a session on {_clip(_source(no_session[0]))}",
                          self._details("no_session", key, no_session,
                                        actions=sorted({str(e["action"]) for e in no_session}))))
 
