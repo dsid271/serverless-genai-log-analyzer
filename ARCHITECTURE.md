@@ -4,7 +4,7 @@
 
 ## Implementation Status
 
-This document describes the target architecture. **The current repository implements a fully-functional MVP** (FastAPI + modular plugins + optional Kafka connector + proactive detectors + incident analyzers + RBAC + Audit Logging), an opt-in **local Spark Structured Streaming job** (single container, `local[*]`), and a local Prometheus + Grafana stack. The **cluster-scale Spark/Flink deployment, managed infrastructure, and cloud observability (LangSmith, Cloud Logging, Kibana) are planned scale-out steps** and are not implemented in this codebase yet.
+This document describes the target architecture. **The current repository implements a fully-functional MVP** (FastAPI + modular plugins + optional Kafka connector + OTLP and format-profile ingestion + actor and session fields + proactive detectors + incident triage and analyzers + RBAC + Audit Logging), an opt-in **local Spark Structured Streaming job** (single container, `local[*]`), and a local Prometheus + Grafana stack. The "Current implementation" diagram below shows what the code does today; the first diagram is the target. The **cluster-scale Spark/Flink deployment, managed infrastructure, and cloud observability (LangSmith, Cloud Logging, Kibana) are planned scale-out steps** and are not implemented in this codebase yet.
 
 **Container images:** a single multi-stage `dockerfile` builds one image per component: the `api` target (FastAPI, spaCy, Chroma; no Java) and the `spark` target (PySpark and Java 21; no spaCy or Chroma). Docker Compose runs each as its own container.
 
@@ -44,7 +44,80 @@ flowchart TD
     style H fill:#ede7f6
 ```
 
-**Target Properties:**
+### Current implementation
+
+What the code does today. Agents and apps send logs to the API (or through Kafka). Every log is mapped to one schema, redacted, stored, and published to an event bus. Each detector gets its own copy of every log and raises incidents. Triage groups the incidents, and Gemini adds an analysis.
+
+```mermaid
+graph TB
+    subgraph Sources["Sources"]
+        LogSources["Log sources<br/>apps, devices, firewalls"]
+        Agents["AI agents<br/>OpenTelemetry SDK or Collector"]
+    end
+
+    subgraph Ingest["Ingestion (API process)"]
+        Kafka["Kafka<br/>optional"]
+        FastAPI["FastAPI<br/>POST /ingest, POST /v1/logs"]
+        Profiles["Format profiles<br/>map to timestamp, severity, source, message,<br/>trace_id, actor_id, actor_type, session_id, action"]
+        Enricher["LogEnricher<br/>PII redaction: a person's id becomes an anon token<br/>agent and service ids kept; IP intel"]
+    end
+
+    subgraph Stores["Storage"]
+        DeltaLake["Delta Lake<br/>local disk"]
+        VectorDB["Vector DB<br/>Chroma local"]
+    end
+
+    subgraph Detect["Detection"]
+        Bus["Event bus<br/>every detector gets every log"]
+        ErrDet["error_spike detector<br/>static threshold"]
+        AgentDet["agent_behaviour detector, opt-in<br/>new action, no session, rate spike"]
+    end
+
+    subgraph SparkPath["Spark job, opt-in"]
+        Spark["Spark streaming<br/>normalize, redact, write Delta<br/>per-source baselines: error count, p95 latency"]
+        Cands["incident-candidates topic<br/>spark_candidates connector"]
+        SparkDelta["Delta table logs_stream"]
+    end
+
+    subgraph Respond["Triage and response"]
+        Triage["Triage<br/>group by source, trace_id or session_id<br/>score, route, list actors"]
+        Incidents["Incident store<br/>SQLite"]
+        Analyzers["Analyzers<br/>simple_summary, gemini_triage<br/>Gemini sees actors, actions, rule<br/>names clipped, angle brackets escaped"]
+        Knowledge["Knowledge base<br/>runbooks, postmortems, OWASP"]
+        Tickets["PagerDuty / ServiceNow / webhook<br/>optional"]
+    end
+
+    API["API and query interface<br/>FastAPI"]
+
+    LogSources -->|Direct HTTP| FastAPI
+    LogSources -->|Optional| Kafka
+    Agents -->|OTLP JSON| FastAPI
+    Kafka -->|Connector| Profiles
+    FastAPI --> Profiles
+    Profiles --> Enricher
+    Enricher -->|Store| DeltaLake
+    Enricher -->|Embeddings| VectorDB
+    Enricher -->|Redacted logs| Bus
+    Bus --> ErrDet
+    Bus --> AgentDet
+    ErrDet -->|Raise incident| Triage
+    AgentDet -->|Raise incident| Triage
+    Kafka -->|logs-raw| Spark
+    Spark --> SparkDelta
+    Spark -->|Spike candidates| Cands
+    Cands -->|Raise incident| Triage
+    Triage --> Incidents
+    Triage -->|Open, update, resolve| Tickets
+    Triage -->|Resolved + note| Knowledge
+    Incidents -->|New incident| Analyzers
+    Knowledge -->|Retrieve| Analyzers
+    Analyzers -->|Attach analysis| Triage
+    Incidents -->|/incidents| API
+    DeltaLake -->|/summary, /query| API
+    SparkDelta -->|/summary, /query| API
+```
+
+**Target properties (first diagram):**
 - **Throughput**: 100 MB/s – 10 GB/s (Kafka → Spark → Storage)
 - **Latency**: <2s P95 for API searches, <5s P95 for LLM analysis
 - **Compliance**: PII masking, audit trail, data retention enforcement
@@ -124,7 +197,7 @@ flowchart TD
 
 ### 3. **Stream Processing (PySpark / Flink)** `[PARTIAL — local Spark job]`
 
-**Implemented today**: `spark/streaming_job.py` runs in one Docker container (`local[*]`, Compose profile `spark`, built from the `spark` target of `dockerfile`). It reads `logs-raw`, applies format profiles, rule-tier redaction (with learned entities and approved PII rule suggestions) and message patterns, writes Delta Lake partitioned by `date`/`source`, and publishes windowed per-source error spikes to `incident-candidates`. The API's `spark_candidates` connector turns those into incidents. It has been run end-to-end locally; it has not been load-tested or deployed to a cluster. The rest of this section is the target design.
+**Implemented today**: `spark/streaming_job.py` runs in one Docker container (`local[*]`, Compose profile `spark`, built from the `spark` target of `dockerfile`). It reads `logs-raw`, applies format profiles, rule-tier redaction (with learned entities and approved PII rule suggestions) and message patterns, writes Delta Lake partitioned by `date`/`source`, and publishes windowed per-source error spikes and p95 latency spikes (`latency_spike`, from `duration_ms`) to `incident-candidates`. Each candidate lists the session ids and actors seen in the window. The API's `spark_candidates` connector turns those into incidents. The error-spike path has been run end-to-end locally. The latency query and the `actor_id`, `actor_type`, `session_id` and `action` columns have not run against real Spark yet. Nothing has been load-tested or deployed to a cluster. The rest of this section is the target design.
 
 **Purpose**:
 - Parse, enrich, filter, and aggregate logs in real time
@@ -214,6 +287,12 @@ errors_per_service = parsed_df \
 **Current Implementation**:
 - **LogConsumer (`ingestion/kafka_consumer.py`)**: An asynchronous `aiokafka` worker that runs as a background task within the FastAPI application.
 - **Enricher (`processing/enricher.py`)**: Performs PII redaction using the `LogRedactor` before logs reach storage.
+- **OTLP endpoint (`processing/otlp.py`, `POST /v1/logs`)**: Accepts OpenTelemetry logs as JSON. AI agents can send logs here with no custom code.
+- **Format profiles (`processing/format_profiles.yaml`)**: Map each source's field names to one schema: `timestamp`, `severity`, `source`, `message`, `trace_id`, and the optional `actor_id`, `actor_type` (`human`, `service`, `agent`), `session_id` and `action`.
+- **Actor redaction (`processing/redactor.py`)**: A person's `actor_id` becomes a stable `anon_<hash>` token. Agent and service ids are stored as sent.
+- **Event bus (`core/event_bus.py`)**: Each detector calls `subscribe()` and gets its own queue, so every detector sees every log.
+- **Detectors (`core/detectors/`)**: `error_spike` (static threshold) and the opt-in `agent_behaviour` (new action, action without a session, per-agent rate spike against the agent's own baseline). Enable with `ENABLED_DETECTORS`.
+- **Triage (`core/triage.py`)**: Joins hits into one open incident when they share a source, a `trace_id` or a `session_id`, and lists the actors involved.
 
 **Future/Scale-Out Plan**:
 - **Apache Flink / Spark**: Migrate the consumption logic to dedicated stream processors for multi-terabyte scale.
@@ -384,7 +463,13 @@ results = vector_db.search(
 - Perform root cause analysis and summarization
 - Detect anomalies and suggest remediation
 
-**Architecture**:
+**Incident triage (`gemini_triage` analyzer)**:
+- Runs once when a new incident is created. It receives an allow-list of incident fields, linked deployments and up to 3 knowledge-base documents (runbooks, postmortems, OWASP references), and returns the ids of the documents it used.
+- For incidents with actors it also receives up to 5 actors (`actor_id`, `actor_type`, count), up to 10 `actions`, the `behaviour_rule` and the number of sessions. Session ids are not sent.
+- Names in logs are untrusted text. Each name is cut to 100 characters and the incident message to 300. `<` is written as `\u003c` in the incident JSON, so a name cannot contain a literal `</incident>` and end the data block early. This limits prompt injection and does not rule it out.
+- `scripts/eval_triage.py` grades the analyzer against `scripts/eval_triage_cases.yaml` (11 cases, including two with hostile actor or action names that carry a canary string). CI runs the retrieval check only. The answer checks need a Gemini key and have not yet had a successful live run.
+
+**Architecture** (query and root-cause path):
 
 #### a) **RAG (Retrieval-Augmented Generation) Pipeline**
 ```
@@ -725,6 +810,31 @@ httpRequest.status=401
    ├─ Logs → Cloud Logging
    ├─ Traces → LangSmith (if LLM used)
    └─ Audit → Cloud Logging (immutable)
+```
+
+### Incident path in the current code
+
+```
+1. Log arrives (POST /ingest, POST /v1/logs, or Kafka)
+   └─ Format profile maps it to the schema, including actor_id, actor_type, session_id, action
+
+2. Enricher
+   ├─ Redacts PII (a person's actor_id becomes an anon_ token)
+   └─ Writes Delta Lake and the vector index, then publishes the log to the event bus
+
+3. Detectors (each has its own queue on the bus)
+   ├─ error_spike: errors per window over a threshold
+   └─ agent_behaviour (opt-in): new action, no session, rate spike against the agent's own baseline
+
+4. Triage
+   ├─ Joins hits that share a source, trace_id or session_id into one open incident
+   ├─ Scores severity, routes to a team, lists the actors
+   └─ Opens, updates or resolves a ticket (optional)
+
+5. Analyzers (new incidents only)
+   └─ gemini_triage reads the incident plus runbooks, and attaches an analysis
+
+The Spark job (opt-in) does its own mapping and redaction and replaces steps 2 and 3. It writes its own Delta table and sends spike candidates to triage.
 ```
 
 ---
