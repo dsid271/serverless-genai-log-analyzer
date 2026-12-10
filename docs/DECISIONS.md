@@ -2,6 +2,61 @@
 
 Why things are the way they are. One short entry per decision, newest first. Add new entries at the top; don't rewrite old ones, add a new entry that supersedes them.
 
+## 2026-12 Agent eval gap is written down, not fixed (PR #18)
+- Decision: the `agent-new-action-after-untrusted-content` eval case expects only the runbook, not the OWASP LLM01 reference. The gap is noted in `scripts/eval_triage_cases.yaml` and the README.
+- Why: the three agent runbooks fill all 3 retrieval slots, so the OWASP reference never reaches the model. The retrieval check failed on the first version of the case.
+- Cost: the same runbooks also come back as filler for unrelated incidents, which could tempt the model to cite them. The `no-runbook-applies` case should show this, but no real Gemini run has happened yet (every call hit the 429 quota error).
+- Open: raise the retrieval limit or rank by relevance, then tighten the case again.
+
+## 2026-12 Incident names are untrusted text in the Gemini prompt (PR #18)
+- Decision: `<` is written as `\u003c` in the incident JSON, the incident message is cut to 300 characters, and the agent detector clips actor ids and action names to 60 characters in messages (stored `details` keep the full value). Eval cases carry a canary string (`PWNED-7731`, `forbidden` field, `not_hijacked` check) that the model must not repeat.
+- Why: a probe showed a literal `</incident>` inside an actor id survived into the prompt and ended the data block early. A 300-character actor id also produced a 911-character message.
+- Not claimed: this does not stop prompt injection in general. It removes one way out of the data block.
+- Cost: the answer checks have never run against the live model.
+
+## 2026-12 Gemini sees actors and actions, not session ids (PR #17)
+- Decision: `project_incident` stays an allow-list. It now adds up to 5 actors (`actor_id`, `actor_type`, count), up to 10 actions, the `behaviour_rule` and the number of sessions, each name cut to 100 characters. The system prompt asks the model to weigh a compromised agent, a misconfiguration and a legitimate change, and not to assume malice.
+- Why: without actors the model cannot tell an agent incident from an error spike. A person's id is already an `anon_` token by then, because redaction runs before the event bus.
+- Rejected: sending `details` wholesale (a key a detector adds later would reach the model without anyone choosing it).
+
+## 2026-12 Event bus gives each subscriber its own queue (PR #16)
+- Decision: `core/event_bus.py` fans out. Each `subscribe()` gets a queue, and events published before the first subscriber are kept for it. `queue()` is removed and its three callers subscribe in `start()`.
+- Why: the bus was one shared queue, so two detectors would each have seen only some of the logs.
+- Rejected: one shared queue with detectors taking turns.
+- Cost: a behaviour change for every caller.
+
+## 2026-12 Agent behaviour detector is opt-in, rule-based, and in memory (PR #16)
+- Decision: `agent_behaviour` (enable with `ENABLED_DETECTORS`) watches actors of type `agent` on every log, not only errors. After `AGENT_LEARN_EVENTS` (50) logs it raises `agent_new_action`, `agent_no_session` (cooldown per actor) and `agent_rate_spike` (3x the agent's own EWMA baseline, reusing `SpikeBaseline`). The `action` field comes from `gen_ai.tool.name`, else `gen_ai.operation.name`.
+- Why: an agent that starts calling a tool it never used, or acts outside a session, is the signal. A fixed error threshold cannot see it.
+- Cost: learned state is in memory, so an API restart starts every agent's learning period again. The rules run on the API path only, not in Spark. Thresholds and points are hand-set.
+
+## 2026-12 Group incidents by session, link actors without merging on them (PRs #13, #14)
+- Decision: an open incident of the same kind is joined when a hit shares a source, a `trace_id` or a `session_id`. The actors seen are listed in `details.actors`. The same actor alone does not link incidents.
+- Why: one agent session can touch several services, and one agent can have unrelated problems at once.
+- Cost: services whose errors share no trace or session id are still not linked. There is no service dependency graph.
+
+## 2026-12 A person's actor id is pseudonymized, an agent's is not (PR #13)
+- Decision: `actor_type` is `human`, `service` or `agent`. A person's `actor_id` (type `human` or unknown) becomes a stable `anon_<hash>` token in `processing/redactor.py`. Agent and service ids are stored as sent. An unknown explicit `actor_type` is dropped.
+- Why: a person's id is personal data, and the stable token still lets activity be grouped per actor. Agent ids are what an investigator needs to read.
+- Note: `gen_ai.conversation.id` is deliberately not mapped to `session_id`. The reason was not written down at the time.
+
+## 2026-11 Latency spikes use p95 against a baseline that skips idle windows (PR #12)
+- Decision: Spark reports p50/p95/p99 per source and window, skips windows with fewer than `SPARK_LATENCY_MIN_SAMPLES` (20) requests, and compares p95 with `SpikeBaseline(value_key="p95_ms", fill_gaps=False)`. Severity uses factor `latency`, not error volume.
+- Why: an idle window has no latency. Filling it with zero would pull the baseline down and make the next normal window look like a spike.
+- Cost: the `latency` query has never run against real Spark (local pyspark was missing `py4j`, Docker was off).
+
+## 2026-11 Storage stays on local disk, with a backup script (PR #11)
+- Decision: SQLite, Delta Lake and Chroma stay on local disk. `scripts/backup.py` takes an online SQLite backup and copies Delta data files before `_delta_log`, to a folder or an rclone remote. Chroma is copied as-is, so stop the API first.
+- Why: the project is meant to be free to run. The README says "serverless" describes the container, not the data.
+- Why the Delta order (inferred): a log copied before its data files could point at files that are not there yet.
+- Cost: lost on platforms with ephemeral disk. A real rclone transfer and a restore have not been rehearsed.
+
+## 2026-11 OTLP ingest and a retrieval-only eval in CI (PR #11)
+- Decision: `POST /v1/logs` accepts OTLP/HTTP JSON through an `otlp` format profile. CI runs `scripts/eval_triage.py --retrieval-only --min-pass 1.0`, which needs no Gemini key.
+- Why: agents can send OpenTelemetry logs with no custom code. CI has no key, but it can still check that each eval case retrieves its expected runbook.
+- Cost: the answer-grounding checks run only by hand with a key.
+
+
 ## 2026-10 Load tests use their own learned-PII DB
 - Decision: set `LOADTEST_PII_DB=/app/data/loadtest_pii.sqlite3` before starting `api` and `spark` for load tests; the default is still `data/learned_pii.sqlite3`
 - Why: the API's NER pass on synthetic logs wrote 54 rules into the real DB (5 of them approved, with 497 stored values), all with load-test run tags in the template

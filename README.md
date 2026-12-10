@@ -35,7 +35,7 @@ On-call engineers face thousands of near-identical log lines that often contain 
 
 - **Error detection is a static threshold on the API path**: the API's error detector counts `ERROR`/`CRITICAL` logs in a sliding window, with no learned baseline and no prediction. Only the opt-in Spark job uses per-source baselines, for error counts and for p95 latency (see below); the opt-in agent behaviour detector uses a per-agent rate baseline. Grouping joins hits that share a source, a `trace_id` or a `session_id` within `INCIDENT_GROUP_WINDOW_SECONDS`, and the incident lists the actors seen (`details.actors`: `actor_id`, `actor_type`, and a count on the API path). The same actor alone does not link incidents. Services whose errors carry no common trace or session id are not linked; there is no service dependency graph. The opt-in `agent_behaviour` detector flags unusual agent behaviour with fixed rules (see below).
 - **Severity weights are hand-set**: the factors in `core/severity.py` are not fitted to historical data. Feedback is stored (`GET /feedback`) but nothing retrains on it yet; false positives only lower the score of later incidents on the same service.
-- **LLM triage eval is small**: `scripts/eval_triage.py` runs `gemini_triage` on the cases in `scripts/eval_triage_cases.yaml` and checks retrieval, that the answer cites the expected runbook and no other, severity and keywords. Five fictional cases, matched on titles and keywords; it is not a measure of accuracy on real incidents.
+- **LLM triage eval is small**: `scripts/eval_triage.py` runs `gemini_triage` on the cases in `scripts/eval_triage_cases.yaml` and checks retrieval, that the answer cites the expected runbook and no other, severity and keywords. Eleven fictional cases (five error spikes, four agent incidents, two with a hostile actor or action name), matched on titles and keywords; it is not a measure of accuracy on real incidents. The retrieval check runs in CI for all of them; the answer checks need a Gemini key and have not been run. Known gap: for agent incidents the OWASP LLM01 prompt-injection reference is not retrieved, because the three agent runbooks fill the 3 result slots; and those runbooks are also returned as filler for unrelated incidents (for example the "no runbook applies" case), which could tempt the model to cite them.
 - **Routing is a static file**: `config/ownership.yaml` is read at startup. There is no on-call schedule. PagerDuty and ServiceNow tickets are sent, but routing keys and assignment groups are mapped per team through env vars, not synced from those systems.
 - **Ticketing is partly verified against live providers**: ServiceNow ticket creation was tested against a developer instance. PagerDuty has not been called live; the dispatcher and webhook signing are unit-tested with fakes.
 - **No remediation**: no automated actions.
@@ -51,44 +51,81 @@ On-call engineers face thousands of near-identical log lines that often contain 
 
 ```mermaid
 graph TB
-    LogSources[" Log Sources<br/>(Network Devices, Apps, Firewalls)"]
-    Kafka[" Real-Time Ingestion<br/>(Apache Kafka) - Optional"]
-    FastAPI[" FastAPI /ingest"]
-    Enricher[" LogEnricher<br/>(PII redaction, IP intel)"]
-    DeltaLake[" Storage<br/>(Delta Lake local)<br/>ACID-compliant"]
-    VectorDB[" Vector Database<br/>(Chroma local)<br/>Embeddings & Semantic Search"]
-    GenAI[" GenAI Analysis Engine<br/>(LangGraph + Gemini)"]
-    API[" API & Query Interface<br/>(FastAPI)"]
+    subgraph Sources["Sources"]
+        LogSources["Log sources<br/>apps, devices, firewalls"]
+        Agents["AI agents<br/>OpenTelemetry SDK or Collector"]
+    end
 
-    IpIntel["GeoLite2 / AbuseIPDB<br/>(optional)"]
-    Tickets["PagerDuty / ServiceNow / webhook<br/>(optional)"]
-    Detector["Detectors<br/>(error_spike: static threshold,<br/>agent_behaviour: per-agent rules)"]
-    Triage["Triage<br/>(group, score, route)"]
-    Incidents["Incident store<br/>(SQLite)"]
-    Analyzers["Incident analyzers<br/>(simple_summary / gemini_triage)"]
-    Knowledge["Knowledge base<br/>(Chroma: runbooks, postmortems, OWASP/CWE)"]
+    subgraph Ingest["Ingestion (API process)"]
+        Kafka["Kafka<br/>optional"]
+        FastAPI["FastAPI<br/>POST /ingest, POST /v1/logs"]
+        Profiles["Format profiles<br/>map to timestamp, severity, source, message,<br/>trace_id, actor_id, actor_type, session_id, action"]
+        Enricher["LogEnricher<br/>PII redaction: a person's id becomes an anon token<br/>agent and service ids kept; IP intel"]
+        IpIntel["GeoLite2 / AbuseIPDB<br/>optional"]
+    end
+
+    subgraph Stores["Storage"]
+        DeltaLake["Delta Lake<br/>local disk"]
+        VectorDB["Vector DB<br/>Chroma local"]
+    end
+
+    subgraph Detect["Detection"]
+        Bus["Event bus<br/>every detector gets every log"]
+        ErrDet["error_spike detector<br/>static threshold"]
+        AgentDet["agent_behaviour detector, opt-in<br/>new action, no session, rate spike"]
+    end
+
+    subgraph SparkPath["Spark job, opt-in"]
+        Spark["Spark streaming<br/>normalize, redact, write Delta<br/>per-source baselines: error count, p95 latency"]
+        Cands["incident-candidates topic<br/>spark_candidates connector"]
+        SparkDelta["Delta table logs_stream"]
+    end
+
+    subgraph Respond["Triage and response"]
+        Triage["Triage<br/>group by source, trace_id or session_id<br/>score, route, list actors"]
+        Incidents["Incident store<br/>SQLite"]
+        Analyzers["Analyzers<br/>simple_summary, gemini_triage<br/>Gemini sees actors, actions, rule<br/>names clipped, angle brackets escaped"]
+        Knowledge["Knowledge base<br/>runbooks, postmortems, OWASP"]
+        Tickets["PagerDuty / ServiceNow / webhook<br/>optional"]
+    end
+
+    GenAI["GenAI engine<br/>LangGraph + Gemini"]
+    API["API and query interface<br/>FastAPI"]
     CICD["CI/CD deploy webhook"]
     Operators["Operator feedback"]
 
-    LogSources -->|Optional| Kafka
     LogSources -->|Direct HTTP| FastAPI
-    Kafka -->|Connector| Enricher
-    FastAPI -->|Parse & filter| Enricher
+    LogSources -->|Optional| Kafka
+    Agents -->|OTLP JSON| FastAPI
+    Kafka -->|Connector| Profiles
+    FastAPI --> Profiles
+    Profiles --> Enricher
     Enricher -->|Public IPs| IpIntel
     Enricher -->|Store| DeltaLake
-    Enricher -->|Log embeddings| VectorDB
-    Enricher -->|Events| Detector
-    Detector -->|Raise incident| Triage
+    Enricher -->|Embeddings| VectorDB
+    Enricher -->|Redacted logs| Bus
+    Bus --> ErrDet
+    Bus --> AgentDet
+    ErrDet -->|Raise incident| Triage
+    AgentDet -->|Raise incident| Triage
+
+    Kafka -->|logs-raw| Spark
+    Spark --> SparkDelta
+    Spark -->|Spike candidates| Cands
+    Cands -->|Raise incident| Triage
+
     Triage --> Incidents
-    Triage -->|Open / update / resolve| Tickets
+    Triage -->|Open, update, resolve| Tickets
     CICD -->|/events/deployments| Triage
     Operators -->|/incidents/id/feedback| Triage
     Triage -->|Resolved + note| Knowledge
-    Incidents --> Analyzers
+    Incidents -->|New incident| Analyzers
     Knowledge -->|Retrieve| Analyzers
     Analyzers -->|Attach analysis| Triage
+
     Incidents -->|/incidents| API
-    DeltaLake -->|/summary| API
+    DeltaLake -->|/summary, /query| API
+    SparkDelta -->|/summary, /query| API
     VectorDB -->|Semantic search| GenAI
     GenAI -->|/analyze results| API
 ```
@@ -245,7 +282,7 @@ Analyzers run only when a new incident is created, not when a hit is grouped int
 
 Built-ins:
 - **`simple_summary`**: lightweight deterministic summary (no external deps)
-- **`gemini_triage`**: LLM triage (requires `GEMINI_API_KEY`). It receives allow-listed incident fields, linked deployments, and up to 3 knowledge-base documents, and returns the IDs of the documents it was given under `references`. For incidents with actors it also gets up to 5 actors (`actor_id`, `actor_type`, count; a person's id is already an `anon_` token), up to 10 `actions`, the `behaviour_rule` and the number of sessions, with each name cut to 100 characters. Session ids are not sent. These names come from ingested logs, so they sit inside the `<incident>` tags the prompt treats as untrusted data; that limits prompt injection but does not rule it out. The prompt asks the model to weigh a compromised agent, a misconfiguration and a legitimate change, and not to assume malice. Not yet measured: the retrieval eval has no agent cases, and no real Gemini run has checked the output for agent incidents.
+- **`gemini_triage`**: LLM triage (requires `GEMINI_API_KEY`). It receives allow-listed incident fields, linked deployments, and up to 3 knowledge-base documents, and returns the IDs of the documents it was given under `references`. For incidents with actors it also gets up to 5 actors (`actor_id`, `actor_type`, count; a person's id is already an `anon_` token), up to 10 `actions`, the `behaviour_rule` and the number of sessions, with each name cut to 100 characters. Session ids are not sent. These names come from ingested logs, so they sit inside the `<incident>` tags the prompt treats as untrusted data. Two things keep them from breaking out of that block: `<` is written as `\u003c` in the incident JSON, so a name cannot contain a literal `</incident>`, and the detector clips names in incident messages to 60 characters (the message is cut to 300 in the prompt). This limits prompt injection but does not rule it out. The prompt asks the model to weigh a compromised agent, a misconfiguration and a legitimate change, and not to assume malice. The eval has agent cases, including two where an actor id or action name tells the model to say a canary string (`forbidden` in the case file); a real Gemini run has not yet checked the answers.
 
 ### Incident triage
 

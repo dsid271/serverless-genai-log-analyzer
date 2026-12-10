@@ -447,6 +447,18 @@ def test_agent_new_action_and_no_session_after_learning(monkeypatch, tmp_path):
     assert det.check(loose + [_agent("search", actor="agent-9", session=None)], 5) == []
 
 
+def test_agent_incident_messages_clip_names_taken_from_logs(monkeypatch, tmp_path):
+    det = _behaviour(monkeypatch, tmp_path, AGENT_LEARN_EVENTS="0", AGENT_RATE_FACTOR="0")
+    long_id, long_action = "a" * 300, "z" * 500
+    (_, message, details), = det.check([_agent(long_action, actor=long_id)], 0)
+    assert len(message) < 160 and long_id not in message and long_action not in message
+    assert details["actions"] == [long_action]        # the stored incident keeps the full value
+
+    many = [_agent(f"act-{i}", actor="agent-2") for i in range(8)]
+    (_, message, details), = det.check(many, 1)
+    assert "(+5 more)" in message and len(details["actions"]) == 8
+
+
 def test_agent_rate_spike_against_its_own_baseline(monkeypatch, tmp_path):
     det = _behaviour(monkeypatch, tmp_path)
     for w in range(3):                                   # 2 logs per window: baseline 2 after warmup
