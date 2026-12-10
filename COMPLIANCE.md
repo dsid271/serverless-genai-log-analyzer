@@ -22,6 +22,7 @@ Defaults that affect several items: authentication is **off** (`ENABLE_AUTH=fals
   - [x] Passwords, tokens, API keys, secrets: value replaced with `[REDACTED]` when it sits under a sensitive key such as `password`. A password written inside free text is not detected by the rules.
   - [x] Emails: first character and domain kept (`u***@domain.com`)
   - [x] Identifier keys (`customer_id`, `user_id`): replaced with a keyed-hash token `anon_<hash>`. Set `PII_PSEUDONYM_KEY`; the default key is not safe for real use.
+  - [x] `actor_id` of a person (`actor_type` `human` or unknown): replaced with the same `anon_<hash>` token before the log reaches storage, an incident or the Gemini prompt. Agent and service ids are stored as sent, so do not use a personal identifier as an agent id. Session ids are stored as sent and are not sent to Gemini.
 - [ ] Classification metadata: tag all logs (public / internal / confidential / PII)
 - [ ] Testing: precision and false-negative rate are not measured. The rule tier is reliable for emails, Luhn-valid card numbers and SSNs. NER over-triggers on syslog (for example `%BGP-5-ADJCHANGE`) and has not been evaluated on network logs. No labelled evaluation set exists yet.
 

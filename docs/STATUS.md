@@ -2,15 +2,23 @@
 
 Overwrite this file as things change; don't append. Why-decisions go in `DECISIONS.md`.
 
-**Last updated:** 2026-10-13
+**Last updated:** 2026-12-10
 
 ## Current state
-- `ruff check .` passes; `pytest` passes (84 tests).
-- Implemented (verified by reading code and git history): SQLite incident store, severity scoring, incident grouping, ownership routing, feedback endpoint, deployment events, knowledge base, IP enrichment, ticketing notifiers, Kafka batching with manual commit, Spark job and load generator, learned PII entities behind approval, SQLite API key store.
+- `ruff check .` passes; the CI test command passes (123 tests on `feat/agent-eval-and-hardening` , PR #18; it was 84 on 2026-10-13).
+- Implemented (verified by reading code and git history): SQLite incident store, severity scoring, incident grouping, ownership routing, feedback endpoint, deployment events, knowledge base, IP enrichment, ticketing notifiers, Kafka batching with manual commit, Spark job and load generator, learned PII entities behind approval, SQLite API key store, OTLP ingest, format profiles with actor and session fields, event bus with one queue per subscriber, `agent_behaviour` detector, Gemini triage with actor context, retrieval and answer eval, backup script.
 - Repo is at `C:\c\Dev\serverless-genai-log-analyzer` (off OneDrive).
-- `.env`: `GEMINI_API_KEY` is set. `SERVICENOW_*`, `PAGERDUTY_ROUTING_KEY`, `ABUSEIPDB_API_KEY` are empty.
+- `.env` : `GEMINI_API_KEY` is set but its quota is used up. Other keys not rechecked.
 
 ## Known gaps
+- **Not run yet (2026-12-10):**
+  - **Full Gemini eval.** Every call returned 429 RESOURCE_EXHAUSTED (the AI Studio chart showed about 120 rejected requests on Dec 9 and 10). The answer checks, including `not_hijacked` on the two hostile cases, have never run. Retrieval-only passes 11 of 11.
+  - **Spark changes from PRs #12, #13, #14, #16** (latency query, `actor_id`/`actor_type`/`session_id`/`action` columns, actors and session ids in candidates). Unit tests only. Not run on real Spark (Docker was off, local pyspark lacks `py4j`).
+  - **PagerDuty live call** and a **real rclone backup and restore.**
+- **Eval retrieval gap:** the three agent runbooks fill all 3 slots, so the OWASP LLM01 reference is never retrieved for agent incidents, and the runbooks also appear as filler for unrelated incidents. See `DECISIONS.md`, 2026-12.
+- **Eval grader:** when a Gemini call fails, `retrieved` is marked failed too, not only `ok`, so a quota failure looks worse than it is. Not fixed.
+- **`agent_behaviour` state is in memory:** a restart starts every agent's 50-log learning period again. The rules do not run in Spark.
+
 - **Kafka/Spark load check (2026-10-12):** all five Compose services started. Command for every run: `uv run python scripts/load_test.py --rate 2000 --duration 30 --wait 180`. The producer managed only 1,750–1,850 logs/s, not 2,000. One run per condition, in this order, same stack unless noted:
 
   | Run | Condition | Sent | End-to-end logs/s | Lag after last send |
@@ -56,19 +64,19 @@ Overwrite this file as things change; don't append. Why-decisions go in `DECISIO
   | A1 cooldown 0 in running container | Confirmed; fixed by recreating the container (now 60) |
   | A3 count pinned to threshold | Refuted: no `clear()`, window trimmed with `popleft()` (`error_spike.py` ~77) |
   | E3 sync `.invoke()` in async | Refuted: uses `asyncio.to_thread` |
-  | E5 silent `except: pass` | None found; `ip_intel.py:117` and `kafka_consumer.py:12` swallow errors without logging, **still to fix** |
+  | E5 silent `except: pass` | Half fixed. `kafka_consumer.py` now logs skipped non-JSON messages (the `except` at line 12 returns `None` and the caller logs it). `ip_intel.py:117` still swallows errors silently, with a comment saying why, **still to fix** |
   | F4 `/analyze` up to 6 LLM calls | Confirmed, **open** |
   | F5 LangSmith tracing on by default | Refuted: `.env.example` has `false` |
   | G4 `contains_pii` from trigger only | Refuted: `any()` over the window (~96) |
   | G5 99%+ precision claim | Confirmed; fixed in `COMPLIANCE.md` |
 - **Open decision: candidate replay on a new consumer group.** `LogConsumer` uses `auto_offset_reset="earliest"` (`ingestion/kafka_consumer.py:53`) for both connectors, so a new `CANDIDATES_GROUP_ID` replays the whole `incident-candidates` topic (298 old candidates on 2026-10-12). Options: `latest` for the candidates consumer only (simple; candidates published while the API is down with no committed offset are lost), or drop candidates older than N minutes in `CandidateHandler` (keeps short outages; needs a chosen N). Not decided.
-- **CI:** runs five test files, including `test_auth_rate_limit.py` (commit `7446b2e`). `test_format_profiles.py` and `test_ingest.py` exist but are not in CI.
+- **CI:** CI runs six test files and the retrieval eval. `test_format_profiles.py` is in CI. `test_ingest.py` is a manual script, not a test.
 - **Task path mismatch:** deployment webhook is `POST /events/deployments` (task says `POST /deployments`); `GET /deployments` matches.
-- No tests for the Kafka connector, analyzers or the LLM path (per README).
+- No test covers the `/analyze` graph in `engine/analyzer.py`.
 
 ## Next steps
 1. ~~Brand-new incident through the Spark path~~ Done (see above); `data/e2e_incidents.sqlite3` deleted.
-2. **Ticket creation, ServiceNow Personal Developer Instance only** (waiting for the PDI). Never use a Cisco ServiceNow instance. Put `SERVICENOW_INSTANCE`, `SERVICENOW_USER`, `SERVICENOW_PASSWORD` in `.env` (gitignored) or the shell, never in the repo, `docker-compose.yml`, docs or commits. Test incidents only. Run with `gemini_triage` off unless the LLM check is the point.
+2. **Ticket creation, ServiceNow Personal Developer Instance only** (waiting for the PDI). Never use a Cisco ServiceNow instance. Put `SERVICENOW_INSTANCE`, `SERVICENOW_USER`, `SERVICENOW_PASSWORD` in `.env` (gitignored) or the shell, never in the repo, `docker-compose.yml`, docs or commits. Test incidents only. Run with `gemini_triage` off unless the LLM check is the point. Note: the README says ServiceNow ticket creation was already tested against a developer instance, but this file has no record of that run. Confirm which is true and record the date.
 3. ~~Benchmark with the agreed method~~ Run 2026-10-13 (see above); not a valid comparison because the producer rate varied. Before benchmarking again, make the input steady: use a `--rate` the host can hold (for example 800), and treat any run whose producer rate misses the target by more than 5% as invalid.
 4. ~~A1–G5 findings check~~ Done (see table above). Still open from it: E5 (add logging at `ip_intel.py:117` and `kafka_consumer.py:12`) and F4 (`/analyze` up to 6 LLM calls).
 5. Decide candidate replay: `auto_offset_reset=latest` for the candidates consumer, or drop candidates older than N minutes.

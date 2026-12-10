@@ -17,6 +17,7 @@ _MAX_DOC_CHARS = 1500
 _MAX_ACTORS = 5
 _MAX_ACTIONS = 10
 _MAX_NAME_CHARS = 100
+_MAX_MESSAGE_CHARS = 300
 
 SYSTEM = (
     "You are an on-call SRE triage assistant. "
@@ -62,6 +63,8 @@ def _actor_context(details: Dict[str, Any]) -> Dict[str, Any]:
 def project_incident(incident: Dict[str, Any]) -> Dict[str, Any]:
     """Whitelist what leaves the trust boundary. Additive by explicit choice only."""
     out = {k: incident.get(k) for k in _ALLOWED if incident.get(k) is not None}
+    if "message" in out:
+        out["message"] = str(out["message"])[:_MAX_MESSAGE_CHARS]
     details = incident.get("details") or {}
     out["details"] = {k: details[k] for k in _ALLOWED_DETAILS if k in details}
     out["details"].update(_actor_context(details))
@@ -69,6 +72,12 @@ def project_incident(incident: Dict[str, Any]) -> Dict[str, Any]:
     if deployments:
         out["deployments"] = [{k: d.get(k) for k in _ALLOWED_DEPLOYMENT} for d in deployments[:5]]
     return out
+
+
+def prompt_json(projected: Dict[str, Any]) -> str:
+    """JSON for the <incident> block. `<` is written as \\u003c (still valid JSON), so text copied from
+    logs, such as an actor or action name, cannot contain a literal </incident> that ends the block early."""
+    return json.dumps(projected, separators=(",", ":")).replace("<", "\\u003c")
 
 
 class GeminiIncidentTriageAnalyzer:
@@ -99,7 +108,7 @@ class GeminiIncidentTriageAnalyzer:
         incident = payload.get("incident", {})
         projected = project_incident(incident)
 
-        body = json.dumps(projected, separators=(",", ":"))
+        body = prompt_json(projected)
         references: List[Dict[str, Any]] = []
         if self._knowledge is not None:
             references = await asyncio.to_thread(self._knowledge.search, incident_query(incident), limit=3)
