@@ -212,7 +212,9 @@ errors_per_service = parsed_df \
 - **Kafka** (to Kibana dashboards in real time)
 
 **Current Implementation**:
-- **LogConsumer (`ingestion/kafka_consumer.py`)**: An asynchronous `aiokafka` worker that runs as a background task within the FastAPI application.
+- **LogConsumer (`ingestion/kafka_consumer.py`)**: An asynchronous `aiokafka` consumer. It polls batches of up to `KAFKA_MAX_BATCH` messages, drops anything that is not a JSON object, and hands the rest to a callback. It commits offsets only after the callback succeeds, so a crash re-delivers the batch (at-least-once). If the callback fails, it rewinds to the start of the batch and retries.
+- **KafkaConnector (`core/connectors/kafka_connector.py`)**: Runs a `LogConsumer` as a background task inside the FastAPI application. It connects in the background and retries with a doubling delay (2 s up to 60 s), so the API starts even when the broker is down.
+- **Two consumers use it**: the `kafka` connector reads `logs-raw` and sends batches through the same pipeline as `POST /ingest`. The `spark_candidates` connector (`core/connectors/candidates_connector.py`) reads the `incident-candidates` topic from the Spark job and raises incidents.
 - **Enricher (`processing/enricher.py`)**: Performs PII redaction using the `LogRedactor` before logs reach storage.
 
 **Future/Scale-Out Plan**:
