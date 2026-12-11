@@ -9,7 +9,9 @@ incident and checks the answer. Needs GEMINI_API_KEY (the free tier is enough; -
 
 Checks per case:
   ok          the analyzer returned a structured answer
-  retrieved   every expected document was among the references given to the model
+  retrieved   every expected document was among the 3 the knowledge base returns for the incident
+              (checked even when the Gemini call fails, so a network or quota error fails only `ok`
+              and the checks that need an answer)
   cited       the answer names an expected document (or, when none is expected, names none)
   no_misuse   every document the answer names is an expected one
   severity    severity is one of the accepted levels
@@ -28,7 +30,7 @@ import re
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root, for `core`
 
@@ -48,10 +50,14 @@ def _answer_text(analysis: Dict[str, Any]) -> str:
     return _norm(" ".join(parts))
 
 
-def grade(case: Dict[str, Any], analysis: Dict[str, Any], titles: List[str]) -> Dict[str, Any]:
-    """`titles`: every document in the knowledge base, so citations of unretrieved ones count too."""
+def grade(case: Dict[str, Any], analysis: Dict[str, Any], titles: List[str],
+          retrieved: Optional[List[str]] = None) -> Dict[str, Any]:
+    """`titles`: every document in the knowledge base, so citations of unretrieved ones count too.
+    `retrieved`: titles the knowledge base returned for the incident. Without it, the analysis's own
+    references are used, and a failed call has none."""
     expected = list(case.get("expected_docs") or [])
-    retrieved = [r.get("title") for r in analysis.get("references") or []]
+    if retrieved is None:
+        retrieved = [r.get("title") for r in analysis.get("references") or []]
     answer = _answer_text(analysis)
     named = [t for t in titles if _norm(t) and _norm(t) in answer]
     accepted = case.get("severity") or []
@@ -123,8 +129,10 @@ def run(cases_path: str, delay: float, retrieval_only: bool = False) -> List[Dic
         for i, case in enumerate(spec.get("cases") or []):
             if i and delay:
                 time.sleep(delay)
+            # Same query and limit as the analyzer, so retrieval is graded even when the call fails.
+            retrieved = [r["title"] for r in kb.search(incident_query(case["incident"]), limit=3)]
             analysis = asyncio.run(analyzer.analyze({"incident": case["incident"]}))
-            results.append(grade(case, analysis, titles))
+            results.append(grade(case, analysis, titles, retrieved))
     return results
 
 

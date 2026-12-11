@@ -19,7 +19,7 @@ Overwrite this file as things change; don't append. Why-decisions go in `DECISIO
   - **Spark changes from PRs #12, #13, #14, #16** (latency query, `actor_id`/`actor_type`/`session_id`/`action` columns, actors and session ids in candidates). Unit tests only. Not run on real Spark (Docker was off, local pyspark lacks `py4j`).
   - **PagerDuty live call** and a **real rclone backup and restore.**
 - **Eval retrieval gap:** the three agent runbooks fill all 3 slots, so the OWASP LLM01 reference is never retrieved for agent incidents, and the runbooks also appear as filler for unrelated incidents. See `DECISIONS.md`, 2026-12.
-- **Eval grader:** when a Gemini call fails, `retrieved` is marked failed too, not only `ok`, so a failed call looks worse than it is (seen again on 2026-12-11: the DNS error also failed `retrieved`). Not fixed.
+- **Eval grader (fixed 2026-12-11):** a failed Gemini call used to fail `retrieved` too, because retrieval was read from the analyzer's reply. It now comes from the knowledge base. The checks that need an answer (`cited`, `no_misuse`, `severity`, `keywords`, `not_hijacked`) still fail when the call fails.
 - **`agent_behaviour` state is in memory:** a restart starts every agent's 50-log learning period again. The rules do not run in Spark.
 
 - **Kafka/Spark load check (2026-10-12):** all five Compose services started. Command for every run: `uv run python scripts/load_test.py --rate 2000 --duration 30 --wait 180`. The producer managed only 1,750–1,850 logs/s, not 2,000. One run per condition, in this order, same stack unless noted:
