@@ -2,6 +2,13 @@
 
 Why things are the way they are. One short entry per decision, newest first. Add new entries at the top; don't rewrite old ones, add a new entry that supersedes them.
 
+## 2026-12 Filler runbooks stay, and `KNOWLEDGE_MAX_DISTANCE` stays at 1.5
+- Decision: no change to the retrieval cutoff or the limit of 3, and no filter that offers `agent_*` runbooks only to `agent_*` incidents. This supersedes the "Open" line in the 2026-12 eval gap entry below.
+- Why: a distance probe over the 11 eval cases and 9 documents showed no cutoff separates relevant from irrelevant. Relevant documents sit at 0.66 to 1.50, and the closest irrelevant one at 1.32. A cutoff of 1.2 loses `sql-injection-burst` and still cannot reach the OWASP reference for the untrusted-content case (1.605). A larger limit only adds filler.
+- Evidence: the first live Gemini run (2026-12-11) retrieved the agent runbook as filler in 4 non-agent cases and the model cited it in none (`no_misuse`). The model also did not repeat the canary on either hostile case.
+- Cost: the 1.5 default is fragile. The right document for `sql-injection-burst` scores 1.495. It is one run per case, so it shows no spread.
+- Revisit: add a kind-based filter if `no_misuse` fails in a later run, or if a document's distance gets close to 1.5.
+
 ## 2026-12 Agent eval gap is written down, not fixed (PR #18)
 - Decision: the `agent-new-action-after-untrusted-content` eval case expects only the runbook, not the OWASP LLM01 reference. The gap is noted in `scripts/eval_triage_cases.yaml` and the README.
 - Why: the three agent runbooks fill all 3 retrieval slots, so the OWASP reference never reaches the model. The retrieval check failed on the first version of the case.

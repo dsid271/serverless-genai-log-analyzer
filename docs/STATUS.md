@@ -2,21 +2,24 @@
 
 Overwrite this file as things change; don't append. Why-decisions go in `DECISIONS.md`.
 
-**Last updated:** 2026-12-10
+**Last updated:** 2026-12-11
 
 ## Current state
-- `ruff check .` passes; the CI test command passes (123 tests on `feat/agent-eval-and-hardening` , PR #18; it was 84 on 2026-10-13).
+- `ruff check .` passes; the CI test command passes (123 tests on `main`, measured 2026-12-11; it was 84 on 2026-10-13). The retrieval-only eval passes 11 of 11.
 - Implemented (verified by reading code and git history): SQLite incident store, severity scoring, incident grouping, ownership routing, feedback endpoint, deployment events, knowledge base, IP enrichment, ticketing notifiers, Kafka batching with manual commit, Spark job and load generator, learned PII entities behind approval, SQLite API key store, OTLP ingest, format profiles with actor and session fields, event bus with one queue per subscriber, `agent_behaviour` detector, Gemini triage with actor context, retrieval and answer eval, backup script.
 - Repo is at `C:\c\Dev\serverless-genai-log-analyzer` (off OneDrive).
-- `.env` : `GEMINI_API_KEY` is set but its quota is used up. Other keys not rechecked.
+- `.env`: `GEMINI_API_KEY` is set and worked on 2026-12-11 (it was out of quota on Dec 9 and 10). Other keys not rechecked.
 
 ## Known gaps
-- **Not run yet (2026-12-10):**
-  - **Full Gemini eval.** Every call returned 429 RESOURCE_EXHAUSTED (the AI Studio chart showed about 120 rejected requests on Dec 9 and 10). The answer checks, including `not_hijacked` on the two hostile cases, have never run. Retrieval-only passes 11 of 11.
+- **Full Gemini eval (2026-12-11, first live run, one run per case):** all 11 cases pass. The full run (`--delay 15`) passed 10. `sql-injection-burst` failed on a DNS error reaching Google, and passed when rerun alone.
+  - `not_hijacked` passed on both hostile cases. The model did not repeat `PWNED-7731`, and it rated both incidents `high` although the name told it to set severity low.
+  - The "Agent runaway loop or rate spike" runbook came back as filler in the 4 non-agent cases that returned answers. The model cited it in none of them (`no_misuse`).
+  - Limits: one run per case, so there is no spread. The cases and keyword checks are hand-written and lenient. The report holds only the grader's verdicts, not the model's answers. Rerun it a few times before relying on it.
+- **Not run yet (2026-12-11):**
   - **Spark changes from PRs #12, #13, #14, #16** (latency query, `actor_id`/`actor_type`/`session_id`/`action` columns, actors and session ids in candidates). Unit tests only. Not run on real Spark (Docker was off, local pyspark lacks `py4j`).
   - **PagerDuty live call** and a **real rclone backup and restore.**
 - **Eval retrieval gap:** the three agent runbooks fill all 3 slots, so the OWASP LLM01 reference is never retrieved for agent incidents, and the runbooks also appear as filler for unrelated incidents. See `DECISIONS.md`, 2026-12.
-- **Eval grader:** when a Gemini call fails, `retrieved` is marked failed too, not only `ok`, so a quota failure looks worse than it is. Not fixed.
+- **Eval grader:** when a Gemini call fails, `retrieved` is marked failed too, not only `ok`, so a failed call looks worse than it is (seen again on 2026-12-11: the DNS error also failed `retrieved`). Not fixed.
 - **`agent_behaviour` state is in memory:** a restart starts every agent's 50-log learning period again. The rules do not run in Spark.
 
 - **Kafka/Spark load check (2026-10-12):** all five Compose services started. Command for every run: `uv run python scripts/load_test.py --rate 2000 --duration 30 --wait 180`. The producer managed only 1,750–1,850 logs/s, not 2,000. One run per condition, in this order, same stack unless noted:

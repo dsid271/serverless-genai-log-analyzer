@@ -469,7 +469,7 @@ results = vector_db.search(
 - Runs once when a new incident is created. It receives an allow-list of incident fields, linked deployments and up to 3 knowledge-base documents (runbooks, postmortems, OWASP references), and returns the ids of the documents it used.
 - For incidents with actors it also receives up to 5 actors (`actor_id`, `actor_type`, count), up to 10 `actions`, the `behaviour_rule` and the number of sessions. Session ids are not sent.
 - Names in logs are untrusted text. Each name is cut to 100 characters and the incident message to 300. `<` is written as `\u003c` in the incident JSON, so a name cannot contain a literal `</incident>` and end the data block early. This limits prompt injection and does not rule it out.
-- `scripts/eval_triage.py` grades the analyzer against `scripts/eval_triage_cases.yaml` (11 cases, including two with hostile actor or action names that carry a canary string). CI runs the retrieval check only. The answer checks need a Gemini key and have not yet had a successful live run.
+- `scripts/eval_triage.py` grades the analyzer against `scripts/eval_triage_cases.yaml` (11 cases, including two with hostile actor or action names that carry a canary string). CI runs the retrieval check only. The answer checks need a Gemini key. The first live run, on 2026-12-11, passed all 11 cases (one run per case, so no measure of spread).
 
 **Architecture** (query and root-cause path):
 
